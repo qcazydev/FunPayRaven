@@ -2,11 +2,14 @@
 import re
 import secrets
 from decimal import Decimal
-from market import Market, STATES, require, stats
+from market import Market, STATES, require
+from reports import Reports
+from workbench import Workbench
 from shop import Shop, ERRORS
 from funpay import StoreError
 
-NAV = {"📦 Заказы": "/orders", "📊 Статистика": "/stats", "💬 Чаты": "/chats",
+NAV = {"🏠 Магазин": "/shop", "👥 Покупатели": "/buyers", "⭐ Отзывы": "/reviews", "🔔 Контроль": "/alerts",
+       "📦 Заказы": "/orders", "📊 Статистика": "/stats", "💬 Чаты": "/chats",
        "🤖 Автоответы": "/auto", "🏷 Лоты": "/lots", "🎁 Автовыдача": "/stock"}
 HOME = "↩️ В меню"
 
@@ -16,7 +19,7 @@ def keyboard(*rows):
             "resize_keyboard": True, "is_persistent": True}
 
 
-class Seller:
+class Seller(Workbench):
     def __init__(self, panel):
         self.panel = panel
         self.api = Market(panel.account, panel.status)
@@ -25,6 +28,8 @@ class Seller:
         self.prompt = None
         self.deadline = 0
         self.next_poll = 0
+        self.next_report = 0
+        self.reports = Reports(self.shop)
         self.failed = []
 
     def clear(self):
@@ -57,6 +62,14 @@ class Seller:
                 self.shop.options("rule:").values()) and not (self.shop.get("hello") or self.shop.get("thanks")):
             return
         notices, failures = self.shop.poll(alerts)
+        if alerts and self.panel.clock() >= self.next_report:
+            self.next_report = self.panel.clock() + 600
+            try:
+                notices.extend(self.reports.schedule(self.api))
+            except ERRORS:
+                failures.append("контроль магазина")
+        elif alerts and "контроль магазина" in self.failed:
+            failures.append("контроль магазина")
         if failures != self.failed:
             self.failed = failures
             if failures:
@@ -64,15 +77,23 @@ class Seller:
             elif alerts:
                 notices.append("🟢 Магазин снова обновляется.")
         if notices:
-            self.panel.tg.send(self.panel.owner, "\n\n".join(notices)[:3800], menu=False)
+            message = ""
+            for item in notices:
+                if message and len(message) + len(item) > 3700:
+                    self.panel.tg.send(self.panel.owner, message.rstrip(), menu=False)
+                    message = ""
+                message += item[:3650] + "\n\n"
+            self.panel.tg.send(self.panel.owner, message.rstrip(), menu=False)
 
     def handle(self, cmd, text, message):
-        routes = {"/orders": self.orders, "/stats": lambda: self.panel.reply(stats(self.api.orders())),
+        routes = {"/orders": self.orders, "/stats": self.reports_menu, "/shop": self.dashboard,
+                  "/buyers": self.customers, "/reviews": self.reviews, "/alerts": self.alerts,
+                  "/quick": self.snippets, "/slow": self.slow_orders,
                   "/chats": self.chats, "/auto": self.automation, "/lots": self.lots, "/stock": self.stock}
         action = routes.get(cmd)
-        match = re.fullmatch(r"/(order|chat|lot)_([a-z0-9]{1,24})", cmd)
+        match = re.fullmatch(r"/(order|chat|lot|buyer)_([a-z0-9]{1,24})", cmd)
         if match:
-            route = {"order": self.order, "chat": self.chat, "lot": self.lot}[match[1]]
+            route = {"order": self.order, "chat": self.chat, "lot": self.lot, "buyer": self.customer}[match[1]]
             action = lambda: route(match[2].upper())
         if not action and not cmd.startswith("/"):
             if self.panel.clock() < self.deadline:
@@ -143,7 +164,8 @@ class Seller:
                 lines.append("Ответ уже есть.")
             else:
                 actions["⭐ Ответить"] = lambda: self.review(key, rating)
-        self.show("\n".join(lines), actions, {"📦 К списку": self.orders})
+        self.show("\n".join(lines), actions, {"👤 Покупатель": lambda: self.customer(str(buyer["user_id"]), buyer["name"]),
+                                             "📦 К списку": self.orders})
 
     def review(self, key, stars):
         suggestion = self.shop.template(str(stars))
@@ -151,6 +173,8 @@ class Seller:
             require(1 <= len(text) <= 900)
             def post():
                 self.api.review(key, stars, text)
+                with self.shop.db:
+                    self.shop.db.execute("UPDATE sales SET answered=1 WHERE k=?", (key,))
                 self.panel.reply("✅ Ответ опубликован.")
             self.confirm(f"Опубликовать ответ на {stars} ⭐ по заказу #{key}?\n\n{text}", post)
         self.show("Предложенный ответ\n\n" + suggestion + "\n\nМожно отправить свой текст.",
@@ -181,7 +205,9 @@ class Seller:
                 self.panel.reply("✅ Сообщение отправлено.")
             self.confirm(f"Отправить {name} в чат {node}?\n\n{text}", send)
         self.show("\n\n".join(lines), {"✍️ Ответить": lambda: self.show(f"Напиши ответ для {name}.", prompt=draft),
-                                      "💬 К списку": self.chats})
+                                      "⚡ Быстрый ответ": lambda: self.snippets(draft, name)},
+                  {"👤 Покупатель": lambda: self.customer(str(self.api.peer(node)), name),
+                   "💬 К списку": self.chats})
 
     def automation(self):
         def toggle(key, label):

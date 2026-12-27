@@ -125,14 +125,35 @@ class Market:
     def orders(self):
         return sales(self.page("/orders/trade"))
 
-    def order(self, key):
-        require(re.fullmatch("[A-Z0-9]{4,24}", key))
+    def history_page(self, cursor=None):
+        if cursor is None:
+            doc = self.page("/orders/trade")
+            sales(doc)
+        else:
+            require(re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", cursor))
+            doc = BeautifulSoup(self.api.request("/orders/trade", {"continue": cursor}), "html.parser")
+        keys = [clean(r, ".tc-order").lstrip("#").strip() for r in doc.select("a.tc-item")]
+        field = doc.select_one('input[type="hidden"][name="continue"]')
+        require(keys or cursor is None or not doc.select_one('input[type="password"]'))
+        return keys, field.get("value") if field else None
+
+    def details(self, keys):
+        keys = list(dict.fromkeys(keys))
+        if not keys:
+            return []
+        require(len(keys) <= 100 and all(re.fullmatch("[A-Z0-9]{4,24}", k) for k in keys))
         obj = json.loads(self.api.request("/api/orders/get", {
-            "order_uids": [key], "include": ["details", "users", "review"]}, as_json=True))
-        require(obj.get("status") == "SUCCESS")
-        row = obj["data"][key]
-        require(row["order_uid"] == key and int(row["seller"]["user_id"]) == self.uid)
-        return row
+            "order_uids": keys, "include": ["details", "users", "review"]}, as_json=True))
+        require(obj.get("status") == "SUCCESS" and isinstance(obj.get("data"), dict))
+        result = []
+        for key in keys:
+            row = obj["data"].get(key)
+            require(row and row["order_uid"] == key and int(row["seller"]["user_id"]) == self.uid)
+            result.append(row)
+        return result
+
+    def order(self, key):
+        return self.details([key])[0]
 
     def peer(self, node):
         m = re.fullmatch(r"users-([1-9]\d{0,18})-([1-9]\d{0,18})", node)

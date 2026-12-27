@@ -132,6 +132,8 @@ class Shop:
         row = self.market.order(sale.id)
         node = row["chat"]["node_name"]
         require(row["status"] == "closed" and self.market.peer(node) == int(row["buyer"]["user_id"]))
+        if self.get("quiet:" + str(row["buyer"]["user_id"])):
+            return ""
         key = "thanks:" + sale.id
         if self.reserve(key):
             self.market.send(node, self.template("thanks").replace("{order}", sale.id).replace("{buyer}", sale.buyer))
@@ -161,6 +163,8 @@ class Shop:
                 notices.append(f"⚠️ /order_{sale.id} · {why} Автоповтора нет.")
 
     def respond(self, chat):
+        if self.get("quiet:" + str(self.market.peer(chat.node))):
+            return
         enabled = self.get("hello")
         rules = self.options("rule:")
         if not enabled and not any(rules.values()):

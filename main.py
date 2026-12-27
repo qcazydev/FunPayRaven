@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import secrets
 import time
 from datetime import datetime, timezone
 from http.client import HTTPSConnection, HTTPException
@@ -17,10 +18,11 @@ from seller import NAV, Seller, keyboard
 from shop import ERRORS
 from market import Market
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 
 
-MENU = keyboard(("📦 Заказы", "📊 Статистика"), ("💬 Чаты", "🤖 Автоответы"),
+MENU = keyboard(("🏠 Магазин", "📊 Статистика"), ("📦 Заказы", "⭐ Отзывы"),
+                ("💬 Чаты", "👥 Покупатели"), ("🤖 Автоответы", "🔔 Контроль"),
                 ("🏷 Лоты", "🎁 Автовыдача"), ("👤 Мой аккаунт", "📡 Статус"), ("🔄 Обновить сессию", "⚙️ Настройки"),
                 ("🚪 Выйти", "ℹ️ Помощь"))
 LOGIN = keyboard(("🔗 Подключить FunPay",), ("⚙️ Настройки", "ℹ️ Помощь"), ("🚪 Выйти",))
@@ -35,6 +37,8 @@ COMMANDS = {**NAV, "📡 Статус": "/status", "🔄 Проверить": "/
             "🔕 Отключить уведомления": "/mute", "🔔 Включить уведомления": "/unmute",
             "5 мин": "/interval5", "15 мин": "/interval15", "30 мин": "/interval30"}
 HELP = ("🐦‍⬛ FunPayRaven · Помощь\n\n"
+        "/shop — сводка магазина\n/buyers — покупатели и заметки\n/reviews — отзывы без ответа\n"
+        "/quick — быстрые ответы\n/alerts — контроль магазина\n/slow — долгие заказы\n"
         "/orders — заказы и отзывы\n/stats — статистика\n/chats — переписка\n"
         "/auto — автоответы\n/lots — цены и остатки\n/stock — автовыдача\n"
         "/login — войти в панель\n/connect — подключить FunPay по ключу из BotHost\n/profile — профиль и общий баланс\n"
@@ -60,12 +64,22 @@ class Telegram:
             raise SystemExit("Проверь BOT_TOKEN в настройках хостинга.")
         self._token = token
 
+    def sales_file(self, chat_id, content):
+        boundary = "raven" + secrets.token_hex(18)
+        header = (f'--{boundary}\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n{chat_id}\r\n'
+                  f'--{boundary}\r\nContent-Disposition: form-data; name="document"; filename="raven-sales.csv"\r\n'
+                  'Content-Type: text/csv; charset=utf-8\r\n\r\n')
+        body = header.encode() + content + f"\r\n--{boundary}--\r\n".encode()
+        return self.request("sendDocument", body, "multipart/form-data; boundary=" + boundary)
+
     def call(self, method, **params):
+        return self.request(method, json.dumps(params).encode(), "application/json")
+
+    def request(self, method, body, content_type):
         conn = HTTPSConnection("api.telegram.org", timeout=35)
         try:
             conn.request("POST", f"/bot{self._token}/{method}",
-                         body=json.dumps(params).encode(),
-                         headers={"Content-Type": "application/json"})
+                         body=body, headers={"Content-Type": content_type})
             res = conn.getresponse()
             raw = res.read(4 * 1024 * 1024)
             try:
