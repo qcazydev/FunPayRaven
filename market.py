@@ -1,0 +1,222 @@
+"""Small, strict adapters for FunPay seller pages and chat."""
+import json
+import re
+from dataclasses import dataclass
+from decimal import Decimal
+from bs4 import BeautifulSoup
+from funpay import StoreError
+
+FORMAT = "FunPay не вернул ожидаемые данные. Обнови сессию или открой раздел на сайте."
+STATES = {"paid": "🟡 Оплачен", "closed": "🟢 Завершён", "refunded": "🔴 Возврат",
+          "partially_refunded": "🟠 Частичный возврат", "unpaid": "⚪ Не оплачен"}
+
+
+def require(ok, message=FORMAT):
+    if not ok:
+        raise StoreError(message)
+
+
+def clean(node, selector):
+    part = node.select_one(selector)
+    return " ".join(part.stripped_strings) if part else ""
+
+
+def money(raw):
+    match = re.fullmatch(r"(\d{1,15}(?:[.,]\d{1,8})?)(₽|€|\$|[A-Za-zА-Яа-я]{1,6}\.?)", "".join(raw.split()))
+    require(match)
+    code = match[2].upper()
+    return Decimal(match[1].replace(",", ".")), {"₽": "RUB", "$": "USD", "€": "EUR"}.get(code, code)
+
+
+@dataclass(frozen=True)
+class Order:
+    id: str
+    state: str
+    title: str
+    buyer: str
+    date: str
+    amount: Decimal
+    currency: str
+
+
+@dataclass(frozen=True)
+class Chat:
+    id: str
+    node: str
+    name: str
+    preview: str
+    last: int
+    unread: bool
+
+
+def sales(page):
+    header = clean(page, "h1.page-header").lower()
+    require(header.startswith(("мои продажи", "my sales", "мої продажі")))
+    result = []
+    for row in page.select("a.tc-item"):
+        key = clean(row, ".tc-order").lstrip("#").strip()
+        require(re.fullmatch("[A-Z0-9]{4,24}", key))
+        state = "refunded" if "warning" in row["class"] else "paid" if "info" in row["class"] else "closed"
+        result.append(Order(key, state, clean(row, ".order-desc div"), clean(row, ".media-user-name span"),
+                            clean(row, ".tc-date-time"), *money(clean(row, ".tc-price"))))
+    return result
+
+
+def stats(rows):
+    lines = [f"📊 Последние продажи · {len(rows)}", "Первая страница FunPay. Суммы заказов до учёта расходов."]
+    for state, title in (("closed", "Завершены"), ("paid", "В работе"), ("refunded", "Возвраты")):
+        selected = [r for r in rows if r.state == state]
+        lines.append(f"\n{title} · {len(selected)}")
+        for code in sorted({r.currency for r in selected}):
+            values = [r.amount for r in selected if r.currency == code]
+            total = sum(values)
+            lines.append(f"{total:.2f} {code} · средний чек {total/len(values):.2f} {code}")
+    return "\n".join(lines)
+
+
+def parse_form(page, key):
+    form = page.select_one("form.form-offer-editor")
+    require(form, "Лот недоступен для редактирования. Проверь номер лота.")
+    fields = {}
+    for item in form.select("input[name], textarea[name], select[name]"):
+        name = item["name"]
+        kind = item.get("type", "").lower()
+        if kind in ("submit", "button", "file", "reset") or item.has_attr("disabled"):
+            continue
+        if kind in ("radio", "checkbox") and not item.has_attr("checked"):
+            if kind == "checkbox":
+                fields.setdefault(name, "")
+            continue
+        if item.name == "select":
+            if item.find_parent(class_="hidden"):
+                continue
+            option = item.select_one("option[selected]") or item.select_one("option")
+            require(option and not item.has_attr("multiple"))
+            value = option.get("value", option.text)
+        elif item.name == "textarea":
+            value = item.text
+        else:
+            value = item.get("value", "on" if kind == "checkbox" else "")
+        require(not fields.get(name) or fields[name] == value)
+        fields[name] = value
+    require(fields.get("offer_id") == key and fields.get("node_id") and fields.get("price")
+            and not fields.get("deleted", "").strip("0") and "active" in fields and
+            form.select_one('input[type="checkbox"][name="active"]'))
+    require(not fields.get("auto_delivery") and not fields.get("secrets", "").strip(),
+            "У лота уже есть автовыдача FunPay. Управляй им на сайте, чтобы сохранить запас.")
+    return fields
+
+
+class Market:
+    def __init__(self, account, profile):
+        self.api = account
+        self.uid, self.name = profile.uid, profile.name
+
+    def page(self, url):
+        doc = BeautifulSoup(self.api.request(url), "html.parser")
+        require(clean(doc, ".user-link-name") == self.name)
+        body = doc.find("body")
+        if body and body.get("data-app-data"):
+            token = json.loads(body["data-app-data"]).get("csrf-token")
+            if token:
+                self.api.csrf = token
+        return doc
+
+    def orders(self):
+        return sales(self.page("/orders/trade"))
+
+    def order(self, key):
+        require(re.fullmatch("[A-Z0-9]{4,24}", key))
+        obj = json.loads(self.api.request("/api/orders/get", {
+            "order_uids": [key], "include": ["details", "users", "review"]}, as_json=True))
+        require(obj.get("status") == "SUCCESS")
+        row = obj["data"][key]
+        require(row["order_uid"] == key and int(row["seller"]["user_id"]) == self.uid)
+        return row
+
+    def peer(self, node):
+        m = re.fullmatch(r"users-([1-9]\d{0,18})-([1-9]\d{0,18})", node)
+        if m:
+            a, b = map(int, m.groups())
+            if a < b and self.uid in (a, b):
+                return b if a == self.uid else a
+        return None
+
+    def runner(self, objects, action=None):
+        require(self.api.csrf)
+        result = json.loads(self.api.request("/runner/", {
+            "objects": json.dumps(objects), "csrf_token": self.api.csrf,
+            "request": json.dumps(action) if action else "false"}))
+        if action:
+            reply = result.get("response")
+            require(reply and isinstance(reply, dict) and reply.get("error") is None)
+            return
+        for obj in result["objects"]:
+            if obj.get("type") == objects[0]["type"] and isinstance(obj.get("data"), dict):
+                return obj["data"]
+        raise StoreError(FORMAT)
+
+    def chats(self):
+        data = self.runner([{"type": "chat_bookmarks", "id": self.uid, "tag": "", "data": False}])
+        page = BeautifulSoup(data["html"], "html.parser")
+        result = []
+        for item in page.select("a.contact-item"):
+            node, cid = item.get("data-name", ""), item.get("data-id", "")
+            if not self.peer(node) or not re.fullmatch(r"\d{1,19}", cid):
+                continue
+            result.append(Chat(cid, node, clean(item, ".media-user-name"), clean(item, ".contact-item-message"),
+                               int(item.get("data-node-msg") or 0), "unread" in item["class"]))
+        return result
+
+    def history(self, node):
+        require(self.peer(node))
+        data = self.runner([{"type": "chat_node", "id": node, "tag": "",
+                             "data": {"node": node, "last_message": 0, "content": ""}}])
+        require(data["node"]["name"] == node)
+        result = []
+        for message in data["messages"][-10:]:
+            part = BeautifulSoup(message["html"].replace("<br>", "\n"), "html.parser")
+            result.append((int(message["id"]), int(message["author"]), clean(part, ".chat-msg-text")))
+        return result
+
+    def send(self, node, text):
+        require(self.peer(node) and text.strip() and len(text) <= 1500)
+        self.runner([], {"action": "chat_message", "data": {"node": node, "last_message": 0, "content": text}})
+
+    def review(self, key, rating, text):
+        row = self.order(key)
+        review = row.get("review") or {}
+        require(review.get("rating") == rating and rating in range(1, 6)
+                and not review.get("reply") and not review.get("hidden") and self.api.csrf,
+                "Отзыв изменился или на него уже ответили. Обнови заказ.")
+        result = json.loads(self.api.request("/orders/review", {
+            "authorId": self.uid, "orderId": key, "text": text, "rating": rating, "csrf_token": self.api.csrf}))
+        require(result.get("content") and not result.get("error"))
+
+    def lots(self):
+        page = self.page(f"/users/{self.uid}/")
+        result = []
+        for item in page.select('a.tc-item[href*="/lots/"]'):
+            key = re.search(r"[?&]id=([1-9]\d{0,17})(?:&|$)", item["href"])
+            if key:
+                result.append((key[1], clean(item, ".tc-desc-text") or clean(item, ".tc-server"),
+                               clean(item, ".tc-price"), clean(item, ".tc-amount"),
+                               bool(item.select_one(".auto-dlv-icon"))))
+        return result
+
+    def editor(self, key):
+        require(re.fullmatch(r"[1-9]\d{0,17}", key))
+        return parse_form(self.page("/lots/offerEdit?offer=" + key), key)
+
+    def change(self, before, field, value):
+        key = before["offer_id"]
+        current = self.editor(key)
+        def stable(fields):
+            return {k: v for k, v in fields.items() if k != "csrf_token"}
+        require(stable(before) == stable(current), "Лот уже изменился. Открой его заново.")
+        require(field in ("active", "price", "amount") and field in current and self.api.csrf)
+        current.update({field: value, "csrf_token": self.api.csrf})
+        reply = json.loads(self.api.request("/lots/offerSave", current))
+        require(not reply.get("error") and not reply.get("errors"))
+        check = self.editor(key)
+        require((bool(check[field]) == bool(value)) if field == "active" else Decimal(check[field]) == Decimal(value))

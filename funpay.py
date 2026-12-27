@@ -1,4 +1,4 @@
-"""Read-only FunPay session. Never send or persist raw responses or cookies."""
+"""FunPay session restricted to a single HTTPS origin. Never send or persist raw responses or cookies."""
 import json
 import re
 from dataclasses import dataclass
@@ -6,7 +6,7 @@ from decimal import Decimal
 from http.client import HTTPSConnection, HTTPException
 from http.cookies import SimpleCookie, CookieError
 from time import monotonic
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlencode
 
 
 @dataclass(frozen=True)
@@ -52,6 +52,7 @@ class FunPay:
     def __init__(self, key, clock=monotonic):
         self._key = key.strip()
         self._sid = ""
+        self.csrf = ""
         self._clock = clock
         self._renew_at = 0
         self.retry_at = 0
@@ -61,6 +62,7 @@ class FunPay:
 
     def reset_session(self):
         self._sid = ""
+        self.csrf = ""
         self._renew_at = 0
 
     def check(self):
@@ -68,6 +70,7 @@ class FunPay:
             return Status("missing")
         if not re.fullmatch(r"[a-zA-Z0-9_-]{32}", self._key):
             return Status("invalid")
+        self.csrf = ""
         now = self._clock()
         if now < self.retry_at:
             return Status("limited")
@@ -146,6 +149,45 @@ class FunPay:
                     if "PHPSESSID" in cookies:
                         sid = cookies["PHPSESSID"].value
                         self._sid = sid if re.fullmatch(r"[\w,-]{1,128}", sid) else ""
+            session = data.get("session")
+            if isinstance(session, dict) and isinstance(session.get("csrf_token"), str):
+                self.csrf = session["csrf_token"]
             return Status("ok", name, int(uid), format_balances(data))
         finally:
             conn.close()
+
+
+    def request(self, path, form=None, *, as_json=False):
+        if self._clock() < self.retry_at:
+            raise StoreError(MESSAGES["limited"])
+        headers = {"User-Agent": "FunPayRaven/0.4", "FunPay-Client": "FunPayRaven/0.4",
+                   "Accept-Language": "ru", "Cookie": "golden_key=" + self._key}
+        if self._sid:
+            headers["Cookie"] += "; PHPSESSID=" + self._sid
+        body = None
+        if form is not None:
+            headers["X-Requested-With"] = "XMLHttpRequest"
+            headers["Origin"] = "https://funpay.com"
+            headers["Content-Type"] = ("application/json" if as_json
+                                       else "application/x-www-form-urlencoded; charset=UTF-8")
+            body = (json.dumps(form) if as_json else urlencode(form)).encode()
+        conn = HTTPSConnection("funpay.com", timeout=12)
+        try:
+            conn.request("GET" if body is None else "POST", path, body=body, headers=headers)
+            res = conn.getresponse()
+            if res.status == 429:
+                wait = res.getheader("Retry-After", "")
+                self.retry_at = self._clock() + max(300, int(wait) if re.fullmatch(r"\d{1,8}", wait) else 900)
+                raise StoreError(MESSAGES["limited"])
+            if res.status != 200:
+                raise StoreError(f"FunPay ответил HTTP {res.status}. Проверь /status и сайт.")
+            raw = res.read(4194305)
+            if len(raw) > 4194304:
+                raise StoreError("Слишком большой ответ FunPay. Открой раздел на сайте.")
+            return raw.decode("utf-8")
+        finally:
+            conn.close()
+
+
+class StoreError(Exception):
+    """Only operator-safe messages, never raw exception text from upstream."""

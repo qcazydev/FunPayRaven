@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1280" height="340" viewBox="0 0 1280 340" role="img" aria-labelledby="name desc">
   <title id="name">FunPayRaven</title>
-  <desc id="desc">Чёрный ворон на фоне фиолетовой луны. Мониторинг сессии FunPay в Telegram.</desc>
+  <desc id="desc">Чёрный ворон на фоне фиолетовой луны. Панель продавца FunPay в Telegram.</desc>
   <defs>
     <linearGradient id="sky" x2="1" y2=".45">
       <stop stop-color="#0b0c19"/><stop offset=".58" stop-color="#17122e"/><stop offset="1" stop-color="#3b2376"/>
@@ -38,6 +38,6 @@
     <path d="M73 80h17l7-13 12 26 9-13h20" stroke="#b799ff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
     <text x="159" y="86" fill="#d1bbff" font-size="17" font-weight="bold" letter-spacing="3">TELEGRAM BOT</text>
     <text x="66" y="193" font-size="91" letter-spacing="-5" font-weight="bold" fill="#faf8ff">FunPay<tspan fill="#b79bff">Raven</tspan></text>
-    <text x="74" y="254" font-size="28" fill="#d2cde7">Мониторинг сессии FunPay в Telegram</text>
+    <text x="74" y="254" font-size="28" fill="#d2cde7">Панель продавца FunPay в Telegram</text>
   </g>
 </svg>

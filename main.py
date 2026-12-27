@@ -10,23 +10,23 @@ from dataclasses import replace
 from pathlib import Path
 
 from access import Access
-from funpay import FunPay, MESSAGES, Status
+from funpay import FunPay, MESSAGES, StoreError
 from preferences import Preferences, read_preferences, write_preferences
 
-VERSION = "0.3.0"
+from seller import NAV, Seller, keyboard
+from shop import ERRORS
+from market import Market
+
+VERSION = "0.4.0"
 
 
-def keyboard(*rows):
-    return {"keyboard": [[{"text": item} for item in row] for row in rows],
-            "resize_keyboard": True, "is_persistent": True}
-
-
-MENU = keyboard(("👤 Мой аккаунт", "📡 Статус"), ("🔄 Обновить сессию", "⚙️ Настройки"),
+MENU = keyboard(("📦 Заказы", "📊 Статистика"), ("💬 Чаты", "🤖 Автоответы"),
+                ("🏷 Лоты", "🎁 Автовыдача"), ("👤 Мой аккаунт", "📡 Статус"), ("🔄 Обновить сессию", "⚙️ Настройки"),
                 ("🚪 Выйти", "ℹ️ Помощь"))
 LOGIN = keyboard(("🔗 Подключить FunPay",), ("⚙️ Настройки", "ℹ️ Помощь"), ("🚪 Выйти",))
 LOCKED = {"remove_keyboard": True}
 CONFIRM = keyboard(("Подтвердить выход", "Отмена"))
-COMMANDS = {"📡 Статус": "/status", "🔄 Проверить": "/check",
+COMMANDS = {**NAV, "📡 Статус": "/status", "🔄 Проверить": "/check",
             "👤 Мой аккаунт": "/profile", "👤 Профиль": "/profile", "ℹ️ Помощь": "/help",
             "🔐 Войти": "/login", "🔗 Подключить FunPay": "/connect",
             "🔑 Сменить пароль": "/password", "🔒 Закрыть панель": "/lock", "🔄 Обновить сессию": "/refresh",
@@ -35,6 +35,8 @@ COMMANDS = {"📡 Статус": "/status", "🔄 Проверить": "/check",
             "🔕 Отключить уведомления": "/mute", "🔔 Включить уведомления": "/unmute",
             "5 мин": "/interval5", "15 мин": "/interval15", "30 мин": "/interval30"}
 HELP = ("🐦‍⬛ FunPayRaven · Помощь\n\n"
+        "/orders — заказы и отзывы\n/stats — статистика\n/chats — переписка\n"
+        "/auto — автоответы\n/lots — цены и остатки\n/stock — автовыдача\n"
         "/login — войти в панель\n/connect — подключить FunPay по ключу из BotHost\n/profile — профиль и общий баланс\n"
         "/status — последняя проверка\n/check — проверить сейчас\n"
         "/refresh — обновить сессию\n/settings — уведомления и интервал\n"
@@ -88,9 +90,12 @@ class Telegram:
 
 
 class Panel:
-    def __init__(self, tg, account, owner, clock=time.monotonic, path=None):
+    def __init__(self, tg, account, owner, clock=time.monotonic, path=None, store=False):
         self.tg, self.account, self.owner = tg, account, owner
         self.path = path
+        self.store = store
+        self.seller = None
+        self.probed = False
         self.access = Access((path or Path("data/raven-settings.json")).with_name("raven-access.json"),
                              owner, clock)
         self.prefs = read_preferences(path) if path else Preferences()
@@ -127,12 +132,24 @@ class Panel:
         state = "включены" if self.prefs.alerts else "отключены"
         mode = "активны" if self.prefs.active else "приостановлены"
         self.reply(f"⚙️ FunPayRaven {VERSION}\n\nПроверки {mode} · каждые {self.prefs.minutes} мин\n"
-                   f"Уведомления {state}\n\nВыбери интервал или измени уведомления.",
+                   f"Уведомления {state} · магазин обновляется раз в минуту при открытой панели\n\nВыбери интервал или измени уведомления.",
                    keyboard((toggle,), ("5 мин", "15 мин", "30 мин"),
                             ("🔑 Сменить пароль", "🔒 Закрыть панель"), ("↩️ В меню",)))
 
     def refresh(self):
         self.status = self.account.check()
+        if self.seller and (self.status.code != "ok" or self.status.uid != self.seller.api.uid):
+            self.close_store()
+        if self.store and self.status.code == "ok" and not self.probed:
+            self.probed = True
+            market = Market(self.account, self.status)
+            for name, read in (("Заказы", market.orders), ("Чаты", market.chats), ("Лоты", market.lots)):
+                try:
+                    read()
+                    log(name + " • ok")
+                except ERRORS as exc:
+                    reason = str(exc) if isinstance(exc, StoreError) else type(exc).__name__
+                    log(name + " • нет данных · " + reason)
         self.stamp = datetime.now(timezone.utc).strftime("%d.%m %H:%M UTC")
         self.last = self.clock()
         self.next_check = max(self.last + self.prefs.minutes * 60, self.account.retry_at)
@@ -158,11 +175,36 @@ class Panel:
         self.notified = self.status.code
         self.pending = False
 
+    def close_store(self):
+        if self.seller:
+            self.seller.shop.db.close()
+            self.seller = None
+
+    def erase(self, msg):
+        if msg.get("message_id"):
+            try:
+                return self.tg.call("deleteMessage", chat_id=self.owner, message_id=msg["message_id"])
+            except (TelegramError, HTTPException, OSError, ValueError):
+                pass
+        return False
+
+    def ensure_store(self):
+        if self.store and self.access.open and self.prefs.active and self.status and self.status.code == "ok":
+            if self.seller is None:
+                self.seller = Seller(self)
+            return True
+        return False
+
     def tick(self):
         if not self.owner or not self.prefs.active:
             return
         if self.clock() >= self.next_check:
             self.refresh()
+        try:
+            if self.ensure_store():
+                self.seller.poll()
+        except ERRORS:
+            log("Магазин • проверка недоступна")
         if self.pending and self.access.open:
             try:
                 self.send_status("Связь восстановлена\n" if self.status.code == "ok" else "")
@@ -202,12 +244,7 @@ class Panel:
             if (not self.access.stage or text.startswith("/") or text in COMMANDS):
                 self.reply(self.access.begin())
                 return
-            deleted = False
-            if msg.get("message_id"):
-                try:
-                    deleted = self.tg.call("deleteMessage", chat_id=uid, message_id=msg["message_id"])
-                except (TelegramError, HTTPException, OSError, ValueError):
-                    pass
+            deleted = self.erase(msg)
             if self.account.is_key(text) or re.fullmatch(r"[0-9]+:[\w-]{25,}", text):
                 result = "Не отправляй ключи и токены. Введи отдельный пароль Raven."
             else:
@@ -225,9 +262,23 @@ class Panel:
             return
         if cmd != "/confirm":
             self.confirm_until = 0
+        if self.store:
+            try:
+                if self.ensure_store() and self.seller.handle(cmd, text, msg):
+                    return
+            except ERRORS:
+                log("Магазин • проверь папку data")
+                if cmd in NAV.values():
+                    self.reply("Магазин недоступен. Проверь папку data.")
+                    return
+            if cmd in NAV.values():
+                self.reply("Сначала подключи FunPay через /connect.")
+                return
+            if cmd in ("/lock", "/password", "/confirm"):
+                self.close_store()
         if cmd == "/lock":
             self.access.lock()
-            self.reply("🔒 Панель закрыта. Войти снова — /login.")
+            self.reply("🔒 Панель закрыта. Автоответы и выдача приостановлены. Войти снова — /login.")
         elif cmd == "/password":
             self.reply(self.access.begin(change=True))
         elif cmd == "/settings":
@@ -235,6 +286,8 @@ class Panel:
         elif cmd in ("/mute", "/unmute"):
             if self.save(alerts=cmd == "/unmute"):
                 self.pending = False
+                if self.seller:
+                    self.seller.next_poll = 0
                 self.notified = self.status.code if self.status else None
                 self.settings()
         elif cmd in ("/interval5", "/interval15", "/interval30"):
@@ -296,7 +349,7 @@ def run(env):
     key = next((env[n].strip() for n in ("golden_key", "FUNPAY_GOLDEN_KEY", "GOLDEN_KEY")
                 if env.get(n, "").strip()), "")
     prefs = Path(__file__).resolve().parent / "data" / "raven-settings.json"
-    panel = Panel(tg, FunPay(key), int(owner) if owner else None, path=prefs)
+    panel = Panel(tg, FunPay(key), int(owner) if owner else None, path=prefs, store=True)
     log(f"FunPayRaven {VERSION} • " + ("владелец задан" if owner else "ожидаю привязку"))
     if owner:
         log("Панель закрыта • для входа отправь /start.")
