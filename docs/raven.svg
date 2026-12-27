@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="340" viewBox="0 0 1280 340" role="img" aria-labelledby="name desc">
+  <title id="name">FunPayRaven</title>
+  <desc id="desc">Чёрный ворон на фоне фиолетовой луны. Мониторинг сессии FunPay в Telegram.</desc>
+  <defs>
+    <linearGradient id="sky" x2="1" y2=".45">
+      <stop stop-color="#0b0c19"/><stop offset=".58" stop-color="#17122e"/><stop offset="1" stop-color="#3b2376"/>
+    </linearGradient>
+    <linearGradient id="moon" x2=".22" y2="1">
+      <stop stop-color="#eff0ff"/><stop offset=".55" stop-color="#c5afff"/><stop offset="1" stop-color="#8d64f0"/>
+    </linearGradient>
+    <linearGradient id="wing" x2=".3" y2="1">
+      <stop stop-color="#563c93"/><stop offset="1" stop-color="#13102b"/>
+    </linearGradient>
+    <pattern id="stars" width="151" height="107" patternUnits="userSpaceOnUse">
+      <circle cx="29" cy="12" r="1" fill="#d5cdff"/><circle cx="95" cy="74" r="1.6" fill="#ab87fc"/>
+      <circle cx="75" cy="26" r=".75" fill="white"/><circle cx="134" cy="92" r="1" fill="#c6b0ff"/>
+    </pattern>
+  </defs>
+  <path fill="url(#sky)" d="M0 0h1280v340H0z"/>
+  <path d="M580 0h700v340H580z" fill="url(#stars)" opacity=".55"/>
+  <g fill="none" stroke="#b899ff" opacity=".3">
+    <circle cx="1001" cy="172" r="161"/><circle cx="1001" cy="172" r="199"/><circle cx="1001" cy="172" r="244"/>
+  </g>
+  <circle cx="1001" cy="172" r="136" fill="url(#moon)"/>
+  <path fill="#38246b" d="M600 340l164-57 43 9 96-39 121 32 112-66 32 6 112-52v167z"/>
+  <path fill="#1e153e" d="M512 340l240-39 72 8 130-37 149 14 109-36 68 13v77z"/>
+  <path fill="#0b0b1c" d="M676 340l207-128 36-32 31-63-31 13 42-38-22 5q41-35 93-20 25 6 44 31 51 9 85 60l-78-11-34 20 24 46-13-3 32 66-23-8 71 72z"/>
+  <path fill="#241c45" d="M919 180l51-41 32-6-44 42-15 58-154 89 96-104z"/>
+  <path fill="url(#wing)" d="M750 321l141-107 60-27-67 63 26-9-67 50 21-4-75 34z"/>
+  <path fill="#503679" d="M949 115l38-29 44 1 32 19-44-9z"/>
+  <path fill="#3c2c64" d="M1076 108q49 12 79 53l-82-25-20-4z"/>
+  <path d="M1058 141l78 13-65-5z" fill="#72599c"/>
+  <path fill="#ba93ff" d="M1009 118l36-5-8 12-12 1z"/>
+  <circle cx="1031" cy="119" r="3.5" fill="#fcfcff"/>
+  <path fill="#352655" d="M1050 179l-25 16 26 12-9 5 23 30-45-24-9-38z"/>
+  <g fill="#e1d6ff"><path d="M815 52l2 9 9 2-9 2-2 9-2-9-9-2 9-2z"/><path d="M1170 65l3 13 13 3-13 3-3 13-3-13-13-3 13-3z"/></g>
+  <g font-family="DejaVu Sans,Arial,sans-serif">
+    <path d="M73 80h17l7-13 12 26 9-13h20" stroke="#b799ff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+    <text x="159" y="86" fill="#d1bbff" font-size="17" font-weight="bold" letter-spacing="3">TELEGRAM BOT</text>
+    <text x="66" y="193" font-size="91" letter-spacing="-5" font-weight="bold" fill="#faf8ff">FunPay<tspan fill="#b79bff">Raven</tspan></text>
+    <text x="74" y="254" font-size="28" fill="#d2cde7">Мониторинг сессии FunPay в Telegram</text>
+  </g>
+</svg>
