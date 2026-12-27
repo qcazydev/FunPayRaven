@@ -6,20 +6,37 @@ import time
 from datetime import datetime, timezone
 from http.client import HTTPSConnection, HTTPException
 
-from funpay import FunPay, MESSAGES
+from dataclasses import replace
+from pathlib import Path
 
-INTERVAL = 300
-MENU = {"keyboard": [[{"text": "📡 Статус"}, {"text": "🔄 Проверить"}],
-                     [{"text": "👤 Профиль"}, {"text": "ℹ️ Помощь"}]],
-        "resize_keyboard": True, "is_persistent": True}
+from funpay import FunPay, MESSAGES, Status
+from preferences import Preferences, read_preferences, write_preferences
+
+VERSION = "0.2.0"
+
+
+def keyboard(*rows):
+    return {"keyboard": [[{"text": item} for item in row] for row in rows],
+            "resize_keyboard": True, "is_persistent": True}
+
+
+MENU = keyboard(("👤 Мой аккаунт", "📡 Статус"), ("🔄 Обновить сессию", "⚙️ Настройки"),
+                ("🚪 Выйти", "ℹ️ Помощь"))
+LOGIN = keyboard(("🔐 Войти",), ("⚙️ Настройки", "ℹ️ Помощь"))
+CONFIRM = keyboard(("Подтвердить выход", "Отмена"))
 COMMANDS = {"📡 Статус": "/status", "🔄 Проверить": "/check",
-            "👤 Профиль": "/profile", "ℹ️ Помощь": "/help"}
-HELP = ("FunPayRaven · Помощь\n\n"
-        "/status — последняя проверка\n/check — обновить сейчас\n"
-        "/profile — открыть профиль FunPay\n/id — мой Telegram ID\n\n"
-        "Проверяю связь каждые 5 минут. Если доступ пропадёт или вернётся, "
-        "сообщу здесь. При ограничении запросов подожду дольше.\n\n"
-        "Ключ и токен указывай только на хостинге. Никогда не присылай их в чат.")
+            "👤 Мой аккаунт": "/profile", "👤 Профиль": "/profile", "ℹ️ Помощь": "/help",
+            "🔐 Войти": "/login", "🔄 Обновить сессию": "/refresh",
+            "⚙️ Настройки": "/settings", "🚪 Выйти": "/logout",
+            "Подтвердить выход": "/confirm", "Отмена": "/start", "↩️ В меню": "/start",
+            "🔕 Отключить уведомления": "/mute", "🔔 Включить уведомления": "/unmute",
+            "5 мин": "/interval5", "15 мин": "/interval15", "30 мин": "/interval30"}
+HELP = ("🐦‍⬛ FunPayRaven · Помощь\n\n"
+        "/login — войти по ключу из BotHost\n/profile — профиль и общий баланс\n"
+        "/status — последняя проверка\n/check — проверить сейчас\n"
+        "/refresh — обновить сессию\n/settings — уведомления и интервал\n"
+        "/logout — выйти из Raven\n/id — мой Telegram ID\n\n"
+        "Вход использует golden_key из переменных хостинга. Не отправляй ключ в Telegram.")
 
 
 def log(message):
@@ -63,13 +80,16 @@ class Telegram:
         args = {"chat_id": chat_id, "text": text,
                 "link_preview_options": {"is_disabled": True}}
         if menu:
-            args["reply_markup"] = MENU
+            args["reply_markup"] = MENU if menu is True else menu
         self.call("sendMessage", **args)
 
 
 class Panel:
-    def __init__(self, tg, account, owner, clock=time.monotonic):
+    def __init__(self, tg, account, owner, clock=time.monotonic, path=None):
         self.tg, self.account, self.owner = tg, account, owner
+        self.path = path
+        self.prefs = read_preferences(path) if path else Preferences()
+        self.confirm_until = 0
         self.clock = clock
         self.status = None
         self.stamp = ""
@@ -78,13 +98,38 @@ class Panel:
         self.notified = None
         self.pending = False
 
+    def menu(self):
+        return MENU if self.prefs.active and self.status and self.status.code == "ok" else LOGIN
+
+    def reply(self, text, menu=None):
+        self.tg.send(self.owner, text, menu=menu or self.menu())
+
+    def save(self, **changes):
+        updated = replace(self.prefs, **changes)
+        try:
+            if self.path:
+                write_preferences(self.path, updated)
+        except OSError:
+            self.reply("Не удалось сохранить настройки. Проверь доступ к папке data на хостинге.")
+            return False
+        self.prefs = updated
+        return True
+
+    def settings(self):
+        toggle = "🔕 Отключить уведомления" if self.prefs.alerts else "🔔 Включить уведомления"
+        state = "включены" if self.prefs.alerts else "отключены"
+        mode = "активны" if self.prefs.active else "приостановлены"
+        self.reply(f"⚙️ FunPayRaven {VERSION}\n\nПроверки {mode} · каждые {self.prefs.minutes} мин\n"
+                   f"Уведомления {state}\n\nВыбери интервал или измени уведомления.",
+                   keyboard((toggle,), ("5 мин", "15 мин", "30 мин"), ("↩️ В меню",)))
+
     def refresh(self):
         self.status = self.account.check()
         self.stamp = datetime.now(timezone.utc).strftime("%d.%m %H:%M UTC")
         self.last = self.clock()
-        self.next_check = max(self.last + INTERVAL, self.account.retry_at)
+        self.next_check = max(self.last + self.prefs.minutes * 60, self.account.retry_at)
         log("Проверка FunPay • " + self.status.code)
-        self.pending = (self.status.code != self.notified
+        self.pending = (self.prefs.alerts and self.status.code != self.notified
                         and (self.notified is not None or self.status.code != "ok"))
         if self.notified is None and self.status.code == "ok":
             self.notified = "ok"
@@ -95,17 +140,18 @@ class Panel:
         if status.code == "ok":
             rows.append(f"👤 {status.name} · ID {status.uid}")
             if profile:
-                rows.append(f"https://funpay.com/users/{status.uid}/")
+                amounts = "  ·  ".join(status.balances) or "нет данных"
+                rows.extend(["", "Общий баланс", amounts, "", f"https://funpay.com/users/{status.uid}/"])
         rows.extend(["", "Проверено " + self.stamp])
         return "\n".join(rows)
 
     def send_status(self, prefix="", profile=False):
-        self.tg.send(self.owner, prefix + self.report(profile))
+        self.reply(prefix + self.report(profile))
         self.notified = self.status.code
         self.pending = False
 
     def tick(self):
-        if not self.owner:
+        if not self.owner or not self.prefs.active:
             return
         if self.clock() >= self.next_check:
             self.refresh()
@@ -139,15 +185,62 @@ class Panel:
             return
         if uid != self.owner:
             return
+        if cmd != "/confirm":
+            self.confirm_until = 0
         if cmd == "/id":
-            self.tg.send(uid, f"Твой Telegram ID — {uid}.")
-        elif cmd in ("/start", "/check", "/status", "/profile"):
-            if not self.status or (cmd == "/check" and self.clock() - self.last >= 20
-                                   and self.clock() >= self.account.retry_at):
+            self.reply(f"Твой Telegram ID — {uid}.")
+        elif cmd == "/settings":
+            self.settings()
+        elif cmd in ("/mute", "/unmute"):
+            if self.save(alerts=cmd == "/unmute"):
+                self.pending = False
+                self.notified = self.status.code if self.status else None
+                self.settings()
+        elif cmd in ("/interval5", "/interval15", "/interval30"):
+            if self.save(minutes=int(cmd.removeprefix("/interval"))):
+                self.next_check = max(self.last + self.prefs.minutes * 60, self.account.retry_at)
+                self.settings()
+        elif cmd == "/logout":
+            if not self.prefs.active:
+                self.reply(MESSAGES["paused"])
+                return
+            self.confirm_until = self.clock() + 60
+            self.reply("Выйти из FunPay в Raven?\n\nПроверки остановятся. Сессия Raven будет "
+                       "очищена. Ключ в BotHost и другие устройства останутся без изменений.\n\n"
+                       "Подтверди выход в течение минуты.", CONFIRM)
+        elif cmd == "/confirm":
+            if not self.confirm_until or self.clock() >= self.confirm_until:
+                self.reply("Нет активного подтверждения. Для выхода нажми /logout.")
+                return
+            self.confirm_until = 0
+            if self.save(active=False):
+                self.account.reset_session()
+                self.status, self.notified, self.pending = None, None, False
+                self.stamp = ""
+                self.last = float("-inf")
+                self.reply(MESSAGES["paused"])
+        elif cmd in ("/start", "/login", "/refresh", "/check", "/status", "/profile", "/balance"):
+            if not self.prefs.active and cmd != "/login":
+                self.reply(MESSAGES["paused"])
+                return
+            force = cmd in ("/login", "/refresh")
+            now = self.clock()
+            if now < self.account.retry_at and cmd in ("/login", "/refresh", "/check"):
+                self.reply(MESSAGES["limited"])
+                return
+            if force and now - self.last < 20 and self.status and self.status.code == "ok":
+                self.reply("Повтори обновление через 20 секунд.\n\n" + self.report())
+                return
+            if not self.prefs.active and not self.save(active=True):
+                return
+            if not self.status or (cmd in ("/check", "/refresh", "/login")
+                                   and now - self.last >= 20 and now >= self.account.retry_at):
+                if force:
+                    self.account.reset_session()
                 self.refresh()
-            self.send_status(profile=cmd == "/profile")
+            self.send_status(profile=cmd in ("/profile", "/balance", "/login"))
         else:
-            self.tg.send(uid, HELP)
+            self.reply(HELP)
 
 
 def run(env):
@@ -158,7 +251,9 @@ def run(env):
         raise SystemExit("OWNER_ID должен быть числовым Telegram ID владельца.")
     key = next((env[n].strip() for n in ("golden_key", "FUNPAY_GOLDEN_KEY", "GOLDEN_KEY")
                 if env.get(n, "").strip()), "")
-    panel = Panel(tg, FunPay(key), int(owner) if owner else None)
+    prefs = Path(__file__).resolve().parent / "data" / "raven-settings.json"
+    panel = Panel(tg, FunPay(key), int(owner) if owner else None, path=prefs)
+    log(f"FunPayRaven {VERSION} • " + ("владелец задан" if owner else "ожидаю привязку"))
     if not owner:
         log("Режим настройки. Отправь /id в личном чате и сохрани OWNER_ID в BotHost.")
     offset, delay, ready = 0, 2, False

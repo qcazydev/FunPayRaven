@@ -2,6 +2,7 @@
 import json
 import re
 from dataclasses import dataclass
+from decimal import Decimal
 from http.client import HTTPSConnection, HTTPException
 from http.cookies import SimpleCookie, CookieError
 from time import monotonic
@@ -13,6 +14,24 @@ class Status:
     code: str
     name: str = ""
     uid: int = 0
+    balances: tuple[str, ...] = ()
+
+
+def format_balances(data):
+    """Only total balances reported by FunPay. Never infer withdrawal limits."""
+    result = []
+    amounts = data.get("balances")
+    if isinstance(amounts, dict):
+        for currency in ("RUB", "USD", "EUR"):
+            item = amounts.get(currency)
+            if not isinstance(item, dict):
+                continue
+            raw = str(item.get("amount"))
+            if not re.fullmatch(r"-?\d{1,17}(?:\.\d{1,12})?", raw):
+                continue
+            amount = f"{Decimal(raw):,.2f}".replace(",", " ").replace(".", ",")
+            result.append(f"{amount} {currency}")
+    return tuple(result)
 
 
 MESSAGES = {
@@ -25,6 +44,7 @@ MESSAGES = {
     "limited": "🕒 FunPay ограничил частоту запросов. Повторю проверку позже.",
     "offline": "🟠 FunPay временно недоступен. Повторю проверку автоматически.",
     "unknown": "🟠 Не удалось распознать ответ FunPay. Повторю проверку позже.",
+    "paused": "⚪ Выход выполнен. Для подключения нажми «🔐 Войти».",
 }
 
 
@@ -35,6 +55,10 @@ class FunPay:
         self._clock = clock
         self._renew_at = 0
         self.retry_at = 0
+
+    def reset_session(self):
+        self._sid = ""
+        self._renew_at = 0
 
     def check(self):
         if not self._key:
@@ -119,6 +143,6 @@ class FunPay:
                     if "PHPSESSID" in cookies:
                         sid = cookies["PHPSESSID"].value
                         self._sid = sid if re.fullmatch(r"[\w,-]{1,128}", sid) else ""
-            return Status("ok", name, int(uid))
+            return Status("ok", name, int(uid), format_balances(data))
         finally:
             conn.close()

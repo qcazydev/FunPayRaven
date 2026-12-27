@@ -1,5 +1,7 @@
 """Offline checks. No real credentials or network connections are used."""
 from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import json
 import unittest
 from unittest.mock import Mock, patch
@@ -167,3 +169,81 @@ class TestRaven(unittest.TestCase):
         self.assertEqual(sent["chat_id"], OWNER)
         self.assertNotIn(KEY, str(calls))
         self.assertNotIn(TOKEN, str(self.conn.request.call_args_list))
+
+
+    def test_profile_balance_missing_currency_and_zero(self):
+        data = dict(ACCOUNT["data"], balances={"USD": {"amount": 0}, "RUB": {"amount": "1289.45"},
+                                             "EUR": {"amount": "nan"}})
+        self.conn.getresponse.return_value = response(data={"status": "SUCCESS", "data": data})
+        self.panel.handle(msg("👤 Мой аккаунт"))
+        text = self.tg.send.call_args.args[1]
+        self.assertIn("1 289,45 RUB", text)
+        self.assertIn("0,00 USD", text)
+        self.assertNotIn("EUR", text)
+        self.assertNotIn("баланс", self.output.getvalue())
+
+    def test_logout_persists_until_login(self):
+        folder = self.enterContext(TemporaryDirectory())
+        path = Path(folder) / "data" / "prefs.json"
+        self.panel.path = path
+        self.panel.handle(msg("/start"))
+        self.panel.handle(msg("/logout"))
+        self.panel.handle(msg("Подтвердить выход", 812))
+        self.assertTrue(self.panel.prefs.active)
+        self.panel.handle(msg("Подтвердить выход"))
+        self.assertFalse(self.panel.prefs.active)
+        self.assertIsNone(self.panel.status)
+        self.assertNotIn(KEY, path.read_text())
+        other = main.Panel(self.tg, self.api, OWNER, lambda: self.now, path)
+        self.now = 700
+        other.tick()
+        other.handle(msg("/profile"))
+        self.assertNotIn("Shop_Test", self.tg.send.call_args.args[1])
+        self.assertEqual(self.http.call_count, 1)
+        other.handle(msg("🔐 Войти"))
+        self.assertTrue(other.prefs.active)
+        self.assertEqual(self.http.call_count, 2)
+        self.assertEqual(other.status.code, "ok")
+
+    def test_logout_timeout_and_cancel(self):
+        self.panel.handle(msg("/logout"))
+        self.now = 61
+        self.panel.handle(msg("/confirm"))
+        self.assertTrue(self.panel.prefs.active)
+        self.panel.handle(msg("/logout"))
+        self.panel.handle(msg("Отмена"))
+        self.panel.handle(msg("/confirm"))
+        self.assertTrue(self.panel.prefs.active)
+
+    def test_mute_and_interval(self):
+        self.panel.tick()
+        self.panel.handle(msg("🔕 Отключить уведомления"))
+        self.panel.handle(msg("15 мин"))
+        self.assertFalse(self.panel.prefs.alerts)
+        self.assertEqual(self.panel.next_check, 900)
+        self.tg.send.reset_mock()
+        self.now = 901
+        self.conn.getresponse.return_value = response(401)
+        self.panel.tick()
+        self.assertEqual(self.panel.status.code, "denied")
+        self.tg.send.assert_not_called()
+        self.panel.handle(msg("🔔 Включить уведомления"))
+        self.assertTrue(self.panel.prefs.alerts)
+
+    def test_manual_refresh_drops_cookie(self):
+        self.conn.getresponse.return_value = response(**{"Set-Cookie": "PHPSESSID=session_id_xyz"})
+        self.panel.tick()
+        self.now = 25
+        self.panel.handle(msg("🔄 Обновить сессию"))
+        self.assertEqual(self.conn.request.call_count, 2)
+        self.assertNotIn("PHPSESSID", self.conn.request.call_args.kwargs["headers"]["Cookie"])
+
+    def test_private_settings_and_safe_input(self):
+        for command in ["/logout", "/confirm", "/login", "/mute", "/interval30", "/balance"]:
+            self.panel.handle(msg(command, 999))
+        self.tg.send.assert_not_called()
+        self.panel.handle(msg("/login " + KEY))
+        self.assertNotIn(KEY, self.tg.send.call_args.args[1])
+        self.assertTrue(self.panel.prefs.active)
+        self.assertTrue(self.panel.prefs.alerts)
+        self.assertEqual(self.panel.prefs.minutes, 5)
