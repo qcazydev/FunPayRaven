@@ -38,7 +38,9 @@ class TestRaven(unittest.TestCase):
         self.conn.getresponse.return_value = response()
         self.api = funpay.FunPay(KEY, lambda: self.now)
         self.tg = Mock()
-        self.panel = main.Panel(self.tg, self.api, OWNER, lambda: self.now)
+        self.folder = Path(self.enterContext(TemporaryDirectory()))
+        self.panel = main.Panel(self.tg, self.api, OWNER, lambda: self.now, self.folder / "prefs.json")
+        self.panel.access.open = True
 
     def tearDown(self):
         for secret in (KEY, TOKEN, "session_id_xyz"):
@@ -165,7 +167,8 @@ class TestRaven(unittest.TestCase):
                          ["getMe", "getWebhookInfo", "getUpdates", "sendMessage", "getUpdates"])
         self.assertEqual(json.loads(calls[-1].kwargs["body"])["offset"], 11)
         sent = json.loads(calls[-2].kwargs["body"])
-        self.assertIn("Shop_Test", sent["text"])
+        self.assertNotIn("Shop_Test", sent["text"])
+        self.assertIn("пароль", sent["text"].lower())
         self.assertEqual(sent["chat_id"], OWNER)
         self.assertNotIn(KEY, str(calls))
         self.assertNotIn(TOKEN, str(self.conn.request.call_args_list))
@@ -201,6 +204,9 @@ class TestRaven(unittest.TestCase):
         self.assertNotIn("Shop_Test", self.tg.send.call_args.args[1])
         self.assertEqual(self.http.call_count, 1)
         other.handle(msg("🔐 Войти"))
+        self.assertFalse(other.access.open)
+        other.handle(msg("Example-Pass-846"))
+        other.handle(msg("Example-Pass-846"))
         self.assertTrue(other.prefs.active)
         self.assertEqual(self.http.call_count, 2)
         self.assertEqual(other.status.code, "ok")
@@ -256,3 +262,75 @@ class TestRaven(unittest.TestCase):
         self.assertEqual(self.tg.send.call_count, 1)
         self.assertEqual(self.panel.owner, OWNER)
         self.http.assert_not_called()
+
+
+    def test_password_setup_persistence_and_login(self):
+        p = self.panel
+        p.access.lock()
+        p.handle(msg("/start"))
+        secret = "Example-test-only74"
+        for _ in range(2):
+            event = msg(secret)
+            event["message"]["message_id"] = 41
+            p.handle(event)
+        self.assertTrue(p.access.open)
+        self.tg.call.assert_called_with("deleteMessage", chat_id=OWNER, message_id=41)
+        self.assertNotIn(secret, p.access.path.read_text())
+        self.assertNotIn(secret, self.output.getvalue() + str(self.tg.send.call_args_list))
+        new = main.Panel(self.tg, self.api, OWNER, lambda: self.now, p.path)
+        new.handle(msg("/profile"))
+        self.assertFalse(new.access.open)
+        self.assertNotIn("Shop_Test", self.tg.send.call_args.args[1])
+        new.handle(msg(secret, 991))
+        self.assertFalse(new.access.open)
+        new.handle(msg(secret))
+        self.assertTrue(new.access.open)
+        new.handle(msg("/lock"))
+        self.assertFalse(new.access.open)
+
+    def test_password_retry_limit_and_change(self):
+        p = self.panel
+        p.access.lock()
+        secret = "Example-Bot-396"
+        for text in ["/start", secret, secret, "/lock", "/login"] + ["Wrong"] * 5:
+            p.handle(msg(text))
+        self.assertFalse(p.access.open)
+        p.handle(msg("/login"))
+        p.handle(msg(secret))
+        self.assertFalse(p.access.open)
+        self.now += 301
+        for text in ["/login", secret, "/password", secret, "Change-Raven-123", "Change-Raven-123"]:
+            p.handle(msg(text))
+        self.assertTrue(p.access.open)
+        p.handle(msg("/lock"))
+        p.handle(msg("/login"))
+        p.handle(msg(secret))
+        self.assertFalse(p.access.open)
+        p.handle(msg("Change-Raven-123"))
+        self.assertTrue(p.access.open)
+
+    def test_password_denies_key_and_corrupt_state(self):
+        p = self.panel
+        p.access.lock()
+        p.handle(msg("/login"))
+        p.handle(msg(KEY))
+        self.assertIsNone(p.access.candidate)
+        p.handle(msg("New-password-764"))
+        p.handle(msg("Wrong-repeat"))
+        self.assertFalse(p.access.open)
+        p.access.path.write_text("invalid")
+        new = main.Panel(self.tg, self.api, OWNER, lambda: self.now, p.path)
+        new.handle(msg("/login"))
+        self.assertTrue(new.access.broken)
+        self.assertFalse(new.access.open)
+
+    def test_locked_panel_no_alert_leaks(self):
+        p = self.panel
+        p.access.lock()
+        self.conn.getresponse.side_effect = [response(401), response()]
+        p.tick()
+        self.now = 400
+        p.tick()
+        self.tg.send.assert_not_called()
+        p.handle(msg("/balance"))
+        self.assertNotIn("Shop_Test", self.tg.send.call_args.args[1])

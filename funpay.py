@@ -56,6 +56,9 @@ class FunPay:
         self._renew_at = 0
         self.retry_at = 0
 
+    def is_key(self, value):
+        return bool(self._key and self._key in value)
+
     def reset_session(self):
         self._sid = ""
         self._renew_at = 0

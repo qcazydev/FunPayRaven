@@ -9,10 +9,11 @@ from http.client import HTTPSConnection, HTTPException
 from dataclasses import replace
 from pathlib import Path
 
+from access import Access
 from funpay import FunPay, MESSAGES, Status
 from preferences import Preferences, read_preferences, write_preferences
 
-VERSION = "0.2.1"
+VERSION = "0.3.0"
 
 
 def keyboard(*rows):
@@ -22,20 +23,22 @@ def keyboard(*rows):
 
 MENU = keyboard(("👤 Мой аккаунт", "📡 Статус"), ("🔄 Обновить сессию", "⚙️ Настройки"),
                 ("🚪 Выйти", "ℹ️ Помощь"))
-LOGIN = keyboard(("🔐 Войти",), ("⚙️ Настройки", "ℹ️ Помощь"))
+LOGIN = keyboard(("🔗 Подключить FunPay",), ("⚙️ Настройки", "ℹ️ Помощь"), ("🚪 Выйти",))
+LOCKED = {"remove_keyboard": True}
 CONFIRM = keyboard(("Подтвердить выход", "Отмена"))
 COMMANDS = {"📡 Статус": "/status", "🔄 Проверить": "/check",
             "👤 Мой аккаунт": "/profile", "👤 Профиль": "/profile", "ℹ️ Помощь": "/help",
-            "🔐 Войти": "/login", "🔄 Обновить сессию": "/refresh",
+            "🔐 Войти": "/login", "🔗 Подключить FunPay": "/connect",
+            "🔑 Сменить пароль": "/password", "🔒 Закрыть панель": "/lock", "🔄 Обновить сессию": "/refresh",
             "⚙️ Настройки": "/settings", "🚪 Выйти": "/logout",
             "Подтвердить выход": "/confirm", "Отмена": "/start", "↩️ В меню": "/start",
             "🔕 Отключить уведомления": "/mute", "🔔 Включить уведомления": "/unmute",
             "5 мин": "/interval5", "15 мин": "/interval15", "30 мин": "/interval30"}
 HELP = ("🐦‍⬛ FunPayRaven · Помощь\n\n"
-        "/login — войти по ключу из BotHost\n/profile — профиль и общий баланс\n"
+        "/login — войти в панель\n/connect — подключить FunPay по ключу из BotHost\n/profile — профиль и общий баланс\n"
         "/status — последняя проверка\n/check — проверить сейчас\n"
         "/refresh — обновить сессию\n/settings — уведомления и интервал\n"
-        "/logout — выйти из Raven\n/id — мой Telegram ID\n\n"
+        "/password — сменить пароль\n/lock — закрыть панель\n/logout — выйти из Raven\n/id — мой Telegram ID\n\n"
         "Вход использует golden_key из переменных хостинга. Не отправляй ключ в Telegram.")
 
 
@@ -88,6 +91,8 @@ class Panel:
     def __init__(self, tg, account, owner, clock=time.monotonic, path=None):
         self.tg, self.account, self.owner = tg, account, owner
         self.path = path
+        self.access = Access((path or Path("data/raven-settings.json")).with_name("raven-access.json"),
+                             owner, clock)
         self.prefs = read_preferences(path) if path else Preferences()
         self.confirm_until = 0
         self.clock = clock
@@ -99,6 +104,8 @@ class Panel:
         self.pending = False
 
     def menu(self):
+        if not self.access.open:
+            return LOCKED
         return MENU if self.prefs.active and self.status and self.status.code == "ok" else LOGIN
 
     def reply(self, text, menu=None):
@@ -121,7 +128,8 @@ class Panel:
         mode = "активны" if self.prefs.active else "приостановлены"
         self.reply(f"⚙️ FunPayRaven {VERSION}\n\nПроверки {mode} · каждые {self.prefs.minutes} мин\n"
                    f"Уведомления {state}\n\nВыбери интервал или измени уведомления.",
-                   keyboard((toggle,), ("5 мин", "15 мин", "30 мин"), ("↩️ В меню",)))
+                   keyboard((toggle,), ("5 мин", "15 мин", "30 мин"),
+                            ("🔑 Сменить пароль", "🔒 Закрыть панель"), ("↩️ В меню",)))
 
     def refresh(self):
         self.status = self.account.check()
@@ -155,7 +163,7 @@ class Panel:
             return
         if self.clock() >= self.next_check:
             self.refresh()
-        if self.pending:
+        if self.pending and self.access.open:
             try:
                 self.send_status("Связь восстановлена\n" if self.status.code == "ok" else "")
             except TelegramError as exc:
@@ -187,10 +195,41 @@ class Panel:
             if cmd == "/id":
                 self.tg.send(uid, f"Твой Telegram ID — {uid}.", menu=False)
             return
-        if cmd != "/confirm":
-            self.confirm_until = 0
         if cmd == "/id":
             self.reply(f"Твой Telegram ID — {uid}.")
+            return
+        if not self.access.open:
+            if (not self.access.stage or text.startswith("/") or text in COMMANDS):
+                self.reply(self.access.begin())
+                return
+            deleted = False
+            if msg.get("message_id"):
+                try:
+                    deleted = self.tg.call("deleteMessage", chat_id=uid, message_id=msg["message_id"])
+                except (TelegramError, HTTPException, OSError, ValueError):
+                    pass
+            if self.account.is_key(text) or re.fullmatch(r"[0-9]+:[\w-]{25,}", text):
+                result = "Не отправляй ключи и токены. Введи отдельный пароль Raven."
+            else:
+                result = self.access.enter(msg["text"])
+            if not deleted:
+                result += "\nУдали сообщение с паролем вручную."
+            if not self.access.open:
+                self.reply(result)
+                return
+            if not self.prefs.active and not self.save(active=True):
+                return
+            if self.status is None or self.clock() - self.last >= 20:
+                self.refresh()
+            self.send_status(result + "\n\n")
+            return
+        if cmd != "/confirm":
+            self.confirm_until = 0
+        if cmd == "/lock":
+            self.access.lock()
+            self.reply("🔒 Панель закрыта. Войти снова — /login.")
+        elif cmd == "/password":
+            self.reply(self.access.begin(change=True))
         elif cmd == "/settings":
             self.settings()
         elif cmd in ("/mute", "/unmute"):
@@ -220,8 +259,11 @@ class Panel:
                 self.status, self.notified, self.pending = None, None, False
                 self.stamp = ""
                 self.last = float("-inf")
-                self.reply(MESSAGES["paused"])
-        elif cmd in ("/start", "/login", "/refresh", "/check", "/status", "/profile", "/balance"):
+                self.access.lock()
+                self.reply("Выход выполнен. Проверки остановлены. Чтобы войти снова, нажми /login.")
+        elif cmd in ("/start", "/login", "/connect", "/refresh", "/check", "/status", "/profile", "/balance"):
+            if cmd == "/connect":
+                cmd = "/login"
             if not self.prefs.active and cmd != "/login":
                 self.reply(MESSAGES["paused"])
                 return
@@ -256,6 +298,8 @@ def run(env):
     prefs = Path(__file__).resolve().parent / "data" / "raven-settings.json"
     panel = Panel(tg, FunPay(key), int(owner) if owner else None, path=prefs)
     log(f"FunPayRaven {VERSION} • " + ("владелец задан" if owner else "ожидаю привязку"))
+    if owner:
+        log("Панель закрыта • для входа отправь /start.")
     if not owner:
         log("Режим настройки. Отправь /id в личном чате и сохрани OWNER_ID в BotHost.")
     offset, delay, ready = 0, 2, False
