@@ -57,7 +57,7 @@ class TestRaven(unittest.TestCase):
 
     def test_no_access_from_groups_or_strangers(self):
         for event in (msg("/start", 777), msg("/check", kind="supergroup"),
-                      msg("/profile", kind="channel"), msg("/id", 1), {"callback_query": {}}):
+                      msg("/profile", kind="channel"), msg("/id", 1, "group"), {"callback_query": {}}):
             self.panel.handle(event)
         spoof = msg("/start")
         spoof["message"]["chat"]["id"] = 777
@@ -247,3 +247,12 @@ class TestRaven(unittest.TestCase):
         self.assertTrue(self.panel.prefs.active)
         self.assertTrue(self.panel.prefs.alerts)
         self.assertEqual(self.panel.prefs.minutes, 5)
+
+    def test_self_id_does_not_grant_access(self):
+        self.panel.handle(msg("/id", 17))
+        self.tg.send.assert_called_once_with(17, "Твой Telegram ID — 17.", menu=False)
+        self.panel.handle(msg("/profile", 17))
+        self.panel.handle(msg("/start", 17))
+        self.assertEqual(self.tg.send.call_count, 1)
+        self.assertEqual(self.panel.owner, OWNER)
+        self.http.assert_not_called()

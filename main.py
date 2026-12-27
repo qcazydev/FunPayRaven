@@ -12,7 +12,7 @@ from pathlib import Path
 from funpay import FunPay, MESSAGES, Status
 from preferences import Preferences, read_preferences, write_preferences
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 
 
 def keyboard(*rows):
@@ -184,6 +184,8 @@ class Panel:
                              "До этого доступ к FunPay отключён.", menu=False)
             return
         if uid != self.owner:
+            if cmd == "/id":
+                self.tg.send(uid, f"Твой Telegram ID — {uid}.", menu=False)
             return
         if cmd != "/confirm":
             self.confirm_until = 0
