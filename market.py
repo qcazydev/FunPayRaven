@@ -237,7 +237,10 @@ class Market:
 
     def bump(self, sid, game):
         # A modal request can itself raise offers. Make just one explicit request.
-        data = json.loads(self.api.request("/lots/raise", {"game_id": game, "node_id": sid, "node_ids[]": sid}))
+        ids = (sid,) if type(sid) is int else tuple(dict.fromkeys(sid))
+        require(ids and all(type(i) is int and i > 0 for i in ids) and type(game) is int and game > 0)
+        data = json.loads(self.api.request("/lots/raise", {"game_id": game, "node_id": ids[0],
+                                                          "node_ids[]": ids if len(ids) > 1 else ids[0]}))
         require(isinstance(data, dict) and not data.get("url") and not data.get("modal")
                 and not data.get("html"), "Поднятие требует проверки на сайте FunPay.")
         wait = data.get("wait")

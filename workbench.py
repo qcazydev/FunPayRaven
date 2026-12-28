@@ -173,5 +173,6 @@ class Workbench:
                   "Проверка раз в 10 минут при открытой панели. Вечерняя сводка приходит один раз после 21 ч МСК. "
                   "Долгие заказы считаются от создания. Порог склада относится к включённой выдаче Raven.",
                   buttons[0] | buttons[1], buttons[2] | buttons[3],
+                  {"🔔 Уведомления": self.panel.notifications},
                   {f"⏳ {self.shop.get('delay', '60')} мин": lambda: number("delay"),
                    f"🎁 {self.shop.get('minimum', '3')} шт.": lambda: number("minimum")})

@@ -9,7 +9,7 @@ from desk import Desk
 from shop import Shop, ERRORS
 from funpay import StoreError
 
-NAV = {"📥 Входящие": "/inbox", "⚡ Автоматизация": "/tools",
+NAV = {"📈 Поднять все мои лоты": "/raiseall", "📥 Входящие": "/inbox", "⚡ Автоматизация": "/tools",
        "🏠 Магазин": "/shop", "👥 Покупатели": "/buyers", "⭐ Отзывы": "/reviews", "🔔 Контроль": "/alerts",
        "📦 Заказы": "/orders", "📊 Статистика": "/stats", "💬 Чаты": "/chats",
        "🤖 Автоответы": "/auto", "🏷 Лоты": "/lots", "🎁 Автовыдача": "/stock"}
@@ -33,6 +33,7 @@ class Seller(Workbench, Desk):
         self.next_report = 0
         self.reports = Reports(self.shop)
         self.failed = []
+        self.batch = None
 
     def clear(self):
         self.buttons.clear()
@@ -56,6 +57,8 @@ class Seller(Workbench, Desk):
     def poll(self):
         if self.deadline and self.panel.clock() >= self.deadline:
             self.clear()
+        if self.batch:
+            self.advance_batch()
         if self.panel.clock() < self.next_poll:
             return
         self.next_poll = self.panel.clock() + 60
@@ -64,8 +67,9 @@ class Seller(Workbench, Desk):
                 self.shop.options("lot:").values()) and not any(
                 self.shop.options("rule:").values()) and not (self.shop.get("hello") or self.shop.get("thanks")):
             return
-        notices, failures = self.shop.poll(alerts)
-        notices.extend(self.tick_boost(alerts))
+        notices, failures = self.shop.poll(self.panel.prefs)
+        if not self.batch:
+            notices.extend(self.tick_boost(self.panel.prefs))
         if alerts and self.panel.clock() >= self.next_report:
             self.next_report = self.panel.clock() + 600
             try:
@@ -76,22 +80,21 @@ class Seller(Workbench, Desk):
             failures.append("контроль магазина")
         if failures != self.failed:
             self.failed = failures
-            if failures:
-                notices.append("⚠️ Не обновились разделы — " + ", ".join(failures) + ". Проверь их вручную.")
-            elif alerts:
-                notices.append("🟢 Магазин снова обновляется.")
+            if self.panel.prefs.wants("errors"):
+                notices.append("⚠️ Не обновились разделы — " + ", ".join(failures) + ". Проверь их вручную."
+                               if failures else "🟢 Магазин снова обновляется.")
         if notices:
             message = ""
             for item in notices:
                 if message and len(message) + len(item) > 3700:
-                    self.panel.tg.send(self.panel.owner, message.rstrip(), menu=False)
+                    self.panel.notify(message.rstrip())
                     message = ""
                 message += item[:3650] + "\n\n"
-            self.panel.tg.send(self.panel.owner, message.rstrip(), menu=False)
+            self.panel.notify(message.rstrip())
 
     def handle(self, cmd, text, message):
         routes = {"/inbox": self.inbox, "/tools": self.tools, "/preview": self.preview,
-                  "/night": self.night, "/raise": self.boost, "/orders": self.orders, "/stats": self.reports_menu, "/shop": self.dashboard,
+                  "/night": self.night, "/raise": self.boost, "/raiseall": self.raise_all, "/orders": self.orders, "/stats": self.reports_menu, "/shop": self.dashboard,
                   "/buyers": self.customers, "/reviews": self.reviews, "/alerts": self.alerts,
                   "/quick": self.snippets, "/slow": self.slow_orders,
                   "/chats": self.chats, "/auto": self.automation, "/lots": self.lots, "/stock": self.stock}

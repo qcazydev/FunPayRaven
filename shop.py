@@ -9,6 +9,7 @@ from http.client import HTTPException
 from funpay import StoreError
 from market import STATES, require
 from reports import now
+from preferences import wants
 
 ERRORS = (StoreError, OSError, HTTPException, sqlite3.Error, ValueError, TypeError,
           KeyError, AttributeError, IndexError, ArithmeticError, RecursionError)
@@ -153,16 +154,22 @@ class Shop:
             before = old.get(sale.id)
             if before == sale.state:
                 continue
-            if alerts:
+            event = "refund" if sale.state in ("refunded", "partially_refunded") else sale.state
+            if wants(alerts, event):
                 notices.append(f"{STATES[sale.state]} · {sale.amount} {sale.currency} · /order_{sale.id}")
             try:
                 if not before and sale.state == "paid":
-                    notices.append(self.deliver(sale))
+                    delivered = self.deliver(sale)
+                    if delivered and wants(alerts, "delivery"):
+                        notices.append(delivered)
                 elif before == "paid" and sale.state == "closed":
-                    notices.append(self.thank(sale))
+                    thanked = self.thank(sale)
+                    if thanked and wants(alerts, "thanks"):
+                        notices.append(thanked)
             except ERRORS as exc:
                 why = str(exc) if isinstance(exc, StoreError) else "Проверь заказ и чат вручную."
-                notices.append(f"⚠️ /order_{sale.id} · {why} Автоповтора нет.")
+                if wants(alerts, "errors"):
+                    notices.append(f"⚠️ /order_{sale.id} · {why} Автоповтора нет.")
 
     def reply_plan(self, text, buyer, at=None):
         if self.get("paused"):
@@ -218,12 +225,14 @@ class Shop:
         for c in chats:
             if not c.unread or not c.last or c.last <= old.get(c.id, high):
                 continue
-            if alerts:
-                notices.append(f"💬 {c.name[:50]} · /chat_{c.id}\n{c.preview[:110]}")
+            if wants(alerts, "chat"):
+                preview = f"\n{c.preview[:110]}" if wants(alerts, "preview") else ""
+                notices.append(f"💬 {c.name[:50]} · /chat_{c.id}{preview}")
             try:
                 self.respond(c)
             except ERRORS:
-                notices.append(f"⚠️ Проверь ответ вручную · /chat_{c.id}")
+                if wants(alerts, "errors"):
+                    notices.append(f"⚠️ Проверь ответ вручную · /chat_{c.id}")
 
     def poll(self, alerts):
         notices, failures = [], []

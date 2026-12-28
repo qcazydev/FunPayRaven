@@ -170,7 +170,7 @@ class FunPay:
             headers["Origin"] = "https://funpay.com"
             headers["Content-Type"] = ("application/json" if as_json
                                        else "application/x-www-form-urlencoded; charset=UTF-8")
-            body = (json.dumps(form) if as_json else urlencode(form)).encode()
+            body = (json.dumps(form) if as_json else urlencode(form, doseq=True)).encode()
         conn = HTTPSConnection("funpay.com", timeout=12)
         try:
             conn.request("GET" if body is None else "POST", path, body=body, headers=headers)

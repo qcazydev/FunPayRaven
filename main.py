@@ -12,18 +12,18 @@ from pathlib import Path
 
 from access import Access
 from funpay import FunPay, MESSAGES, StoreError
-from preferences import Preferences, read_preferences, write_preferences
+from preferences import CHANNELS, SOUND, Preferences, read_preferences, write_preferences
 
 from seller import NAV, Seller, keyboard
 from shop import ERRORS
 from market import Market
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 
 
 MENU = keyboard(("📥 Входящие", "🏠 Магазин"), ("📦 Заказы", "💬 Чаты"),
                 ("🏷 Лоты", "🎁 Автовыдача"), ("📊 Статистика", "👥 Покупатели"),
-                ("⭐ Отзывы", "⚡ Автоматизация"), ("👤 Мой аккаунт", "⚙️ Настройки"))
+                ("📈 Поднять все мои лоты",), ("⭐ Отзывы", "⚡ Автоматизация"), ("👤 Мой аккаунт", "⚙️ Настройки"))
 LOGIN = keyboard(("🔗 Подключить FunPay",), ("⚙️ Настройки", "ℹ️ Помощь"), ("🚪 Выйти",))
 LOCKED = {"remove_keyboard": True}
 CONFIRM = keyboard(("Подтвердить выход", "Отмена"))
@@ -35,7 +35,14 @@ COMMANDS = {**NAV, "📡 Статус": "/status", "🔄 Проверить": "/
             "Подтвердить выход": "/confirm", "Отмена": "/start", "↩️ В меню": "/start",
             "🔕 Отключить уведомления": "/mute", "🔔 Включить уведомления": "/unmute",
             "5 мин": "/interval5", "15 мин": "/interval15", "30 мин": "/interval30"}
+COMMANDS.update({"🔔 Уведомления": "/notifications", "🔊 Обычный": "/sound_normal",
+                 "🔇 Без звука": "/sound_silent", "🌙 23–8 МСК": "/sound_night"})
+for key, label in CHANNELS.items():
+    for icon in ("🟢", "⚪"):
+        COMMANDS[f"{icon} {label}"] = "/notify_" + key
+
 HELP = ("🐦‍⬛ FunPayRaven · Помощь\n\n"
+        "/notifications — события и звук\n/raiseall — поднять все обычные лоты\n"
         "/menu — главное меню\n/inbox — требует внимания\n/tools — автоматизация и пауза\n"
         "/raise — поднятие лотов\n/night — ночной режим\n/preview — проверить автоответ\n"
         "/shop — сводка магазина\n/buyers — покупатели и заметки\n/reviews — отзывы без ответа\n"
@@ -96,9 +103,11 @@ class Telegram:
         finally:
             conn.close()
 
-    def send(self, chat_id, text, menu=True):
+    def send(self, chat_id, text, menu=True, silent=False):
         args = {"chat_id": chat_id, "text": text,
                 "link_preview_options": {"is_disabled": True}}
+        if silent:
+            args["disable_notification"] = True
         if menu:
             args["reply_markup"] = MENU if menu is True else menu
         return self.call("sendMessage", **args)
@@ -198,9 +207,28 @@ class Panel:
         mode = "активны" if self.prefs.active else "приостановлены"
         self.reply(f"⚙️ FunPayRaven {VERSION}\n\nПроверки {mode} · каждые {self.prefs.minutes} мин\n"
                    f"Уведомления {state} · магазин обновляется раз в минуту при открытой панели\n\nВыбери интервал или измени уведомления.",
-                   keyboard((toggle,), ("5 мин", "15 мин", "30 мин"),
+                   keyboard(("🔔 Уведомления", toggle), ("5 мин", "15 мин", "30 мин"),
                             ("🔔 Контроль", "📡 Статус"), ("🔄 Обновить сессию", "ℹ️ Помощь"),
                             ("🔑 Сменить пароль", "🔒 Закрыть панель"), ("🚪 Выйти", "↩️ В меню")))
+
+    def notifications(self):
+        prefs = self.prefs
+        toggle = "🔕 Отключить уведомления" if prefs.alerts else "🔔 Включить уведомления"
+        labels = [("⚪ " if k in prefs.disabled else "🟢 ") + label for k, label in CHANNELS.items()]
+        rows = [labels[i:i+2] for i in range(0, len(labels), 2)]
+        self.reply("🔔 Уведомления · " + ("включены" if prefs.alerts else "отключены") +
+                   "\nЗвук · " + SOUND[prefs.sound] +
+                   "\n\n🟢 Включено   ⚪ Выключено\n"
+                   "Нажми на событие для переключения. «Текст сообщений» управляет предпросмотром сообщения покупателя. "
+                   "В тихие часы уведомления приходят без звука.\n\n"
+                   "В «Контроле» доступны отзывы, склад, долгие заказы и вечерняя сводка. "
+                   "Общий выключатель сохраняет выбор. Автоматизация продолжает работать.",
+                   keyboard((toggle,), *rows, ("🔊 Обычный", "🔇 Без звука", "🌙 23–8 МСК"),
+                            ("🔔 Контроль", "⚙️ Настройки"), ("↩️ В меню",)))
+
+    def notify(self, text):
+        if self.prefs.alerts and self.access.open:
+            self.tg.send(self.owner, text, menu=False, silent=self.prefs.silent())
 
     def refresh(self):
         self.status = self.account.check()
@@ -220,7 +248,7 @@ class Panel:
         self.last = self.clock()
         self.next_check = max(self.last + self.prefs.minutes * 60, self.account.retry_at)
         log("Проверка FunPay • " + self.status.code)
-        self.pending = (self.prefs.alerts and self.status.code != self.notified
+        self.pending = (self.prefs.wants("session") and self.status.code != self.notified
                         and (self.notified is not None or self.status.code != "ok"))
         if self.notified is None and self.status.code == "ok":
             self.notified = "ok"
@@ -278,7 +306,9 @@ class Panel:
             log("Магазин • проверка недоступна")
         if self.pending and self.access.open:
             try:
-                self.send_status("Связь восстановлена\n" if self.status.code == "ok" else "")
+                self.notify(("Связь восстановлена\n" if self.status.code == "ok" else "") + self.report())
+                self.notified = self.status.code
+                self.pending = False
             except TelegramError as exc:
                 if exc.code not in (400, 403):
                     raise
@@ -361,13 +391,27 @@ class Panel:
             self.reply(self.access.begin(change=True))
         elif cmd == "/settings":
             self.settings()
+        elif cmd == "/notifications":
+            self.notifications()
+        elif cmd.startswith("/notify_") and cmd[8:] in CHANNELS:
+            key = cmd[8:]
+            disabled = set(self.prefs.disabled) ^ {key}
+            if self.save(disabled=tuple(sorted(disabled))):
+                if key == "session":
+                    self.pending = False
+                    self.notified = self.status.code if self.status else None
+                self.notifications()
+        elif cmd.startswith("/sound_") and cmd[7:] in SOUND:
+            if self.save(sound=cmd[7:]):
+                self.notifications()
         elif cmd in ("/mute", "/unmute"):
             if self.save(alerts=cmd == "/unmute"):
                 self.pending = False
                 if self.seller:
                     self.seller.next_poll = 0
+                    self.seller.next_report = 0
                 self.notified = self.status.code if self.status else None
-                self.settings()
+                self.notifications()
         elif cmd in ("/interval5", "/interval15", "/interval30"):
             if self.save(minutes=int(cmd.removeprefix("/interval"))):
                 self.next_check = max(self.last + self.prefs.minutes * 60, self.account.retry_at)
@@ -445,7 +489,8 @@ def run(env):
                 log(f"FunPayRaven • Telegram подключён{label}.")
                 ready = True
             panel.tick()
-            updates = tg.call("getUpdates", offset=offset, timeout=20, limit=20,
+            timeout = 2 if panel.seller and panel.seller.batch else 20
+            updates = tg.call("getUpdates", offset=offset, timeout=timeout, limit=20,
                               allowed_updates=["message", "callback_query"])
             for update in updates:
                 offset = update["update_id"] + 1
