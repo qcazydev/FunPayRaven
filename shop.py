@@ -8,10 +8,12 @@ from http.client import HTTPException
 
 from funpay import StoreError
 from market import STATES, require
+from reports import now
 
 ERRORS = (StoreError, OSError, HTTPException, sqlite3.Error, ValueError, TypeError,
           KeyError, AttributeError, IndexError, ArithmeticError, RecursionError)
 DEFAULTS = {
+    "night": "Привет, {buyer}! Сейчас я не на связи. Вернусь после {end} МСК и отвечу здесь.",
     "hello": "Привет, {buyer}! Спасибо за сообщение. Напиши, пожалуйста, какой товар тебя интересует.",
     "thanks": "Спасибо за подтверждение заказа #{order}! Если появятся вопросы, напиши сюда.",
     "1": "Жаль, что заказ тебя разочаровал. Напиши в чат заказа, чтобы я мог разобраться.",
@@ -42,7 +44,7 @@ class Shop:
 
     def baseline(self, chats):
         # Exclude existing unread messages and orders when first enabling a feature.
-        if chats and not (self.get("hello") or any(self.options("rule:").values())):
+        if chats and not (self.get("hello") or self.get("night") or any(self.options("rule:").values())):
             self.contacts = {c.id: c.last for c in self.market.chats()}
         if not chats and not (self.get("thanks") or any(self.options("lot:").values())):
             self.previous = {s.id: s.state for s in self.market.orders()}
@@ -90,7 +92,7 @@ class Shop:
         return list(self.db.execute("SELECT k,state FROM actions WHERE k LIKE 'delivery:%' ORDER BY stamp DESC LIMIT 15"))
 
     def deliver(self, sale):
-        if not any(self.options("lot:").values()):
+        if self.get("paused") or not any(self.options("lot:").values()):
             return ""
         row = self.market.order(sale.id)
         details = row.get("type_data") or {}
@@ -127,7 +129,7 @@ class Shop:
         return f"✅ Выдано {int(count)} шт. по #{sale.id}. Остаток лота {lot} — {self.available(lot)}."
 
     def thank(self, sale):
-        if not self.get("thanks"):
+        if self.get("paused") or not self.get("thanks"):
             return ""
         row = self.market.order(sale.id)
         node = row["chat"]["node_name"]
@@ -162,10 +164,29 @@ class Shop:
                 why = str(exc) if isinstance(exc, StoreError) else "Проверь заказ и чат вручную."
                 notices.append(f"⚠️ /order_{sale.id} · {why} Автоповтора нет.")
 
+    def reply_plan(self, text, buyer, at=None):
+        if self.get("paused"):
+            return "", ""
+        start, end = self.get("hours", "23:00-09:00").split("-")
+        clock = (at or now()).strftime("%H:%M")
+        night = start <= clock < end if start < end else clock >= start or clock < end
+        answer = self.get("rule:" + text.strip().casefold())
+        if answer:
+            source = "rule"
+        elif self.get("night") and night:
+            source, answer = "night", self.template("night")
+        elif self.get("hello"):
+            source, answer = "hello", self.template("hello")
+        else:
+            return "", ""
+        return source, answer.replace("{end}", end).replace("{buyer}", buyer)
+
     def respond(self, chat):
         if self.get("quiet:" + str(self.market.peer(chat.node))):
             return
-        enabled = self.get("hello")
+        if self.get("paused"):
+            return
+        enabled = self.get("hello") or self.get("night")
         rules = self.options("rule:")
         if not enabled and not any(rules.values()):
             return
@@ -175,16 +196,16 @@ class Shop:
         mid, author, text = history[-1]
         if mid != chat.last or author != self.market.peer(chat.node) or not text:
             return
-        rule = rules.get("rule:" + text.strip().casefold())
-        if not rule and not enabled:
+        source, answer = self.reply_plan(text, chat.name)
+        if not answer:
             return
         if not self.reserve(f"reply:{chat.id}:{mid}"):
             return
         if not self.reserve(f"cooldown:{chat.id}", 60):
             return
-        if not rule and not self.reserve(f"hello:{chat.id}", 86400):
+        if source != "rule" and not self.reserve(f"{source}:{chat.id}", 86400):
             return
-        self.market.send(chat.node, (rule or self.template("hello")).replace("{buyer}", chat.name))
+        self.market.send(chat.node, answer)
         self.finish(f"reply:{chat.id}:{mid}")
 
     def check_chats(self, notices, alerts):

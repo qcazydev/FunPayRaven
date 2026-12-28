@@ -72,7 +72,8 @@ class Workbench:
             stars = f" · {s.rating} ⭐" if s.rating else ""
             return (f"/order_{s.key} · {STATES[s.state]}{stars}\n"
                     f"{s.name} · {s.amount} {s.currency} · {s.date:%d.%m %H:%M}")
-        self.listing(title, rows, 0, line, refresh, extra)
+        self.listing(title, rows, 0, line, refresh, extra,
+                     pick=lambda r: (f"#{r.key} · {r.name}", lambda: self.order(r.key)))
 
     def slow_orders(self):
         rows = self.reports.slow(self.update_history())
@@ -104,7 +105,8 @@ class Workbench:
             self.show("Введи часть ника или ID покупателя.", prompt=lambda text, m: self.customers(text))
         self.listing("👥 Покупатели из истории", matches, 0, line, lambda: self.customers(query, favorites),
                      {"🔍 Найти": search, "Все покупатели" if favorites else "🌟 Избранные":
-                      lambda: self.customers(favorites=not favorites)})
+                      lambda: self.customers(favorites=not favorites)},
+                     pick=lambda g: (g[0].name, lambda: self.customer(str(g[0].buyer))))
 
     def customer(self, uid, name=None):
         require(uid.isascii() and uid.isdigit() and 0 < int(uid) < 2**63)

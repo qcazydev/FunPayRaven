@@ -166,7 +166,7 @@ class SellerViews(unittest.TestCase):
         return self.tg.send.call_args.args[1] if self.tg.send.called else ""
 
     def yes(self):
-        return self.tg.send.call_args.kwargs["menu"]["keyboard"][0][0]["text"]
+        return self.tg.send.call_args.kwargs["menu"]["inline_keyboard"][0][0]["text"]
 
     def test_summary_and_csv_confirmation(self):
         self.send("/shop", 8)

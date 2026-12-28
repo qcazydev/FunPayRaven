@@ -5,10 +5,12 @@ from decimal import Decimal
 from market import Market, STATES, require
 from reports import Reports
 from workbench import Workbench
+from desk import Desk
 from shop import Shop, ERRORS
 from funpay import StoreError
 
-NAV = {"🏠 Магазин": "/shop", "👥 Покупатели": "/buyers", "⭐ Отзывы": "/reviews", "🔔 Контроль": "/alerts",
+NAV = {"📥 Входящие": "/inbox", "⚡ Автоматизация": "/tools",
+       "🏠 Магазин": "/shop", "👥 Покупатели": "/buyers", "⭐ Отзывы": "/reviews", "🔔 Контроль": "/alerts",
        "📦 Заказы": "/orders", "📊 Статистика": "/stats", "💬 Чаты": "/chats",
        "🤖 Автоответы": "/auto", "🏷 Лоты": "/lots", "🎁 Автовыдача": "/stock"}
 HOME = "↩️ В меню"
@@ -19,7 +21,7 @@ def keyboard(*rows):
             "resize_keyboard": True, "is_persistent": True}
 
 
-class Seller(Workbench):
+class Seller(Workbench, Desk):
     def __init__(self, panel):
         self.panel = panel
         self.api = Market(panel.account, panel.status)
@@ -58,10 +60,12 @@ class Seller(Workbench):
             return
         self.next_poll = self.panel.clock() + 60
         alerts = self.panel.prefs.alerts
-        if not alerts and not any(self.shop.options("lot:").values()) and not any(
+        if not alerts and not any(self.shop.options("bump:").values()) and not self.shop.get("night") and not any(
+                self.shop.options("lot:").values()) and not any(
                 self.shop.options("rule:").values()) and not (self.shop.get("hello") or self.shop.get("thanks")):
             return
         notices, failures = self.shop.poll(alerts)
+        notices.extend(self.tick_boost(alerts))
         if alerts and self.panel.clock() >= self.next_report:
             self.next_report = self.panel.clock() + 600
             try:
@@ -86,7 +90,8 @@ class Seller(Workbench):
             self.panel.tg.send(self.panel.owner, message.rstrip(), menu=False)
 
     def handle(self, cmd, text, message):
-        routes = {"/orders": self.orders, "/stats": self.reports_menu, "/shop": self.dashboard,
+        routes = {"/inbox": self.inbox, "/tools": self.tools, "/preview": self.preview,
+                  "/night": self.night, "/raise": self.boost, "/orders": self.orders, "/stats": self.reports_menu, "/shop": self.dashboard,
                   "/buyers": self.customers, "/reviews": self.reviews, "/alerts": self.alerts,
                   "/quick": self.snippets, "/slow": self.slow_orders,
                   "/chats": self.chats, "/auto": self.automation, "/lots": self.lots, "/stock": self.stock}
@@ -120,7 +125,7 @@ class Seller(Workbench):
             self.panel.reply("⚠️ " + message)
         return True
 
-    def listing(self, title, rows, index, line, refresh, extra=None):
+    def listing(self, title, rows, index, line, refresh, extra=None, pick=None):
         chunk = rows[index:index+6]
         lines = [f"{title} · {len(rows)}"]
         lines.extend(line(row) for row in chunk)
@@ -128,11 +133,16 @@ class Seller(Workbench):
             lines.append("Здесь пока пусто.")
         buttons = {}
         if index:
-            buttons["◀️ Назад"] = lambda: self.listing(title, rows, index-6, line, refresh, extra)
+            buttons["◀️ Назад"] = lambda: self.listing(title, rows, index-6, line, refresh, extra, pick)
         buttons["🔄 Обновить список"] = refresh
         if index+6 < len(rows):
-            buttons["Далее ▶️"] = lambda: self.listing(title, rows, index+6, line, refresh, extra)
-        self.show("\n\n".join(lines), *([extra] if extra else []), buttons)
+            buttons["Далее ▶️"] = lambda: self.listing(title, rows, index+6, line, refresh, extra, pick)
+        actions = []
+        if pick:
+            for i, item in enumerate(chunk, 1):
+                name, fn = pick(item)
+                actions.append({f"{i} · {name[:32]}": fn})
+        self.show("\n\n".join(lines), *actions, *([extra] if extra else []), buttons)
 
     def orders(self, active=False):
         rows = self.api.orders()
@@ -143,7 +153,8 @@ class Seller(Workbench):
                     f"{o.title[:100]}\n{o.buyer[:45]} · {o.date[:50]}")
         self.listing("📦 В работе" if active else "📦 Последние продажи", rows, 0, line,
                      lambda: self.orders(active), {"Все" if active else "Только в работе": lambda: self.orders(not active),
-                                                  "Найти по номеру": self.find_order})
+                                                  "Найти по номеру": self.find_order},
+                     pick=lambda r: (f"#{r.id} · {r.buyer}", lambda: self.order(r.id)))
 
     def find_order(self):
         self.show("Введи номер заказа без #.", prompt=lambda text, m: self.order(text.lstrip("#").upper()))
@@ -165,7 +176,7 @@ class Seller(Workbench):
             else:
                 actions["⭐ Ответить"] = lambda: self.review(key, rating)
         self.show("\n".join(lines), actions, {"👤 Покупатель": lambda: self.customer(str(buyer["user_id"]), buyer["name"]),
-                                             "📦 К списку": self.orders})
+                                             "📦 К списку": self.orders}, {"📥 Входящие": self.inbox})
 
     def review(self, key, stars):
         suggestion = self.shop.template(str(stars))
@@ -185,7 +196,8 @@ class Seller(Workbench):
         def line(c):
             return f"{'🔵' if c.unread else '⚪'} {c.name[:50]} · /chat_{c.id}\n{c.preview[:160]}"
         self.listing("💬 Непрочитанные" if unread else "💬 Последние чаты", rows, 0, line,
-                     lambda: self.chats(unread), {"Все" if unread else "Непрочитанные": lambda: self.chats(not unread)})
+                     lambda: self.chats(unread), {"Все" if unread else "Непрочитанные": lambda: self.chats(not unread)},
+                     pick=lambda c: (c.name, lambda: self.thread(c.node, c.name)))
 
     def chat(self, cid):
         chat = next((c for c in self.api.chats() if c.id == cid), None)
@@ -207,7 +219,7 @@ class Seller(Workbench):
         self.show("\n\n".join(lines), {"✍️ Ответить": lambda: self.show(f"Напиши ответ для {name}.", prompt=draft),
                                       "⚡ Быстрый ответ": lambda: self.snippets(draft, name)},
                   {"👤 Покупатель": lambda: self.customer(str(self.api.peer(node)), name),
-                   "💬 К списку": self.chats})
+                   "💬 К списку": self.chats}, {"📥 Входящие": self.inbox})
 
     def automation(self):
         def toggle(key, label):
@@ -236,7 +248,8 @@ class Seller(Workbench):
             lines.append(f"{mark} {label}\n{self.shop.template(key)}")
             rows.append({mark + " " + label: lambda k=key, l=label: toggle(k, l),
                          "✏️ " + label: lambda k=key: edit(k)})
-        self.show("\n\n".join(lines), *rows, {"⚡ Правила": self.rules, "⭐ Шаблоны отзывов": self.templates})
+        self.show("\n\n".join(lines), *rows, {"⚡ Правила": self.rules, "⭐ Шаблоны отзывов": self.templates},
+                  {"🌙 Ночной режим": self.night, "🧪 Проверить ответ": self.preview})
 
     def templates(self):
         def edit(key):
@@ -278,7 +291,8 @@ class Seller(Workbench):
             return f"{action} · {price} · {count or '—'} шт.\n{title[:140]}\nhttps://funpay.com/lots/offer?id={key}"
         self.listing("🏷 Обычные лоты в профиле", self.api.lots(), 0, line, self.lots,
                      {"🔎 Лот по ID": lambda: self.show("Введи ID своего лота, в том числе скрытого.",
-                                                        prompt=lambda t, m: self.lot(t))})
+                                                        prompt=lambda t, m: self.lot(t)), "📈 Поднять": self.boost},
+                     pick=lambda r: (r[1] or r[0], lambda: self.lot(r[0])))
 
     def lot(self, key):
         fields = self.api.editor(key)
@@ -308,10 +322,9 @@ class Seller(Workbench):
 
     def stock(self):
         lots = self.shop.db.execute("SELECT DISTINCT lot FROM stock ORDER BY lot").fetchall()
-        lines = ["🎁 Склад Raven · коды поштучно", "Для настройки открой свой лот → «Склад»."]
-        for (lot,) in lots[:30]:
+        def line(lot):
             flag = "🟢" if self.shop.get("lot:" + lot) else "⚪"
-            lines.append(f"{flag} /lot_{lot} · {self.shop.available(lot)} шт.")
+            return f"{flag} /lot_{lot} · {self.shop.available(lot)} шт."
         def journal():
             rows = [f"/order_{k.split(':')[1]} · " + ("✅ отправлено" if state == "sent" else "⚠️ проверь чат")
                     for k, state in self.shop.journal()]
@@ -320,7 +333,10 @@ class Seller(Workbench):
             for key in self.shop.options("lot:"):
                 self.shop.set(key, "")
             self.stock()
-        self.show("\n".join(lines), {"🏷 К лотам": self.lots, "🧾 Журнал": journal}, {"⏸ Остановить выдачу": stop})
+        self.listing("🎁 Склад Raven · для добавления открой лот", [lot for (lot,) in lots], 0,
+                     line, self.stock, {"🏷 К лотам": self.lots, "🧾 Журнал": journal,
+                     "⏸ Стоп": lambda: self.confirm("Остановить выдачу по всем лотам?", stop)},
+                     pick=lambda lot: (line(lot), lambda: self.warehouse(lot)))
 
     def warehouse(self, key):
         setting = "lot:" + key
@@ -346,9 +362,26 @@ class Seller(Workbench):
                 self.shop.load(key, codes)
                 self.warehouse(key)
             self.confirm(f"Добавить {len(codes)} строк в лот {key}? Дубликаты пропущу. Проверь удаление сообщения.", save)
+        def reconcile():
+            fields = self.api.editor(key)
+            count = self.shop.available(key)
+            if count:
+                require("amount" in fields, "У лота нет поля количества.")
+                field, value = "amount", str(count)
+                caption = f"Изменить остаток на FunPay с {fields['amount']} на {count} шт.?"
+            else:
+                require(fields["active"], "Кодов нет, лот уже скрыт.")
+                field, value = "active", ""
+                caption = "Свободных кодов нет. Скрыть предложение на FunPay?"
+            def apply():
+                require(self.shop.available(key) == count, "Остаток склада изменился. Повтори сверку.")
+                self.api.change(fields, field, value)
+                self.warehouse(key)
+            self.confirm(f"Лот {key} · {caption}", apply)
         self.show(f"🎁 Лот {key} · {'выдача включена' if enabled else 'выдача выключена'}\n"
                   f"Свободно — {self.shop.available(key)} шт.\nОстаток на сайте регулируется отдельно.",
                   {"➕ Загрузить коды": lambda: self.show("Только товарные коды, по одному в строке. "
                     "До 50 строк. Они пройдут через Telegram и будут храниться открыто на хостинге. "
                     "Не присылай пароли, токены или ключи доступа.", prompt=add)},
-                  {"⏸ Выключить" if enabled else "▶️ Включить выдачу": toggle})
+                  {"⏸ Выключить" if enabled else "▶️ Включить выдачу": toggle},
+                  {"🔄 Сверить с FunPay": reconcile, "🎁 К складу": self.stock})

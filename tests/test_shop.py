@@ -240,7 +240,7 @@ class Menu(unittest.TestCase):
                                        "message_id": 1, "text": text}})
 
     def button(self):
-        return self.tg.send.call_args.kwargs["menu"]["keyboard"][0][0]["text"]
+        return self.tg.send.call_args.kwargs["menu"]["inline_keyboard"][0][0]["text"]
 
     def test_private_and_confirm(self):
         self.send("/chat_77", 39)

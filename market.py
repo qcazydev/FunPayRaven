@@ -214,6 +214,41 @@ class Market:
             "authorId": self.uid, "orderId": key, "text": text, "rating": rating, "csrf_token": self.api.csrf}))
         require(result.get("content") and not result.get("error"))
 
+    def categories(self):
+        profile = self.page(f"/users/{self.uid}/")
+        sections = set()
+        for link in profile.select(".offer-list-title-container h3 a[href]"):
+            match = re.search(r"/lots/([1-9]\d*)/?$", link["href"])
+            if match:
+                sections.add(int(match[1]))
+        if not sections:
+            return {}
+        catalog = json.loads(self.api.request("/api/catalog/get"))
+        require(catalog.get("status") == "SUCCESS")
+        result = {}
+        for game in catalog["data"]["games"]:
+            for section in game.get("sections", []):
+                if section.get("type_id") != "lot":
+                    continue
+                sid = int(section["local_id"])
+                if sid in sections:
+                    result[sid] = (int(game["game_id"]), f"{game['name']} · {section['name']}")
+        return result
+
+    def bump(self, sid, game):
+        # A modal request can itself raise offers. Make just one explicit request.
+        data = json.loads(self.api.request("/lots/raise", {"game_id": game, "node_id": sid, "node_ids[]": sid}))
+        require(isinstance(data, dict) and not data.get("url") and not data.get("modal")
+                and not data.get("html"), "Поднятие требует проверки на сайте FunPay.")
+        wait = data.get("wait")
+        require(str(wait).isascii() and str(wait).isdigit() and 0 < int(wait) < 31536000,
+                "FunPay не указал срок ожидания. Проверь раздел на сайте.")
+        if data.get("error"):
+            require(str(data.get("msg", "")).startswith(("Подождите", "Please wait", "Зачекайте")),
+                    "FunPay отклонил поднятие. Проверь раздел на сайте.")
+            return False, int(wait)
+        return True, int(wait)
+
     def lots(self):
         page = self.page(f"/users/{self.uid}/")
         result = []

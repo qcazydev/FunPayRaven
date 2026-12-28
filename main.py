@@ -18,13 +18,12 @@ from seller import NAV, Seller, keyboard
 from shop import ERRORS
 from market import Market
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 
 
-MENU = keyboard(("🏠 Магазин", "📊 Статистика"), ("📦 Заказы", "⭐ Отзывы"),
-                ("💬 Чаты", "👥 Покупатели"), ("🤖 Автоответы", "🔔 Контроль"),
-                ("🏷 Лоты", "🎁 Автовыдача"), ("👤 Мой аккаунт", "📡 Статус"), ("🔄 Обновить сессию", "⚙️ Настройки"),
-                ("🚪 Выйти", "ℹ️ Помощь"))
+MENU = keyboard(("📥 Входящие", "🏠 Магазин"), ("📦 Заказы", "💬 Чаты"),
+                ("🏷 Лоты", "🎁 Автовыдача"), ("📊 Статистика", "👥 Покупатели"),
+                ("⭐ Отзывы", "⚡ Автоматизация"), ("👤 Мой аккаунт", "⚙️ Настройки"))
 LOGIN = keyboard(("🔗 Подключить FunPay",), ("⚙️ Настройки", "ℹ️ Помощь"), ("🚪 Выйти",))
 LOCKED = {"remove_keyboard": True}
 CONFIRM = keyboard(("Подтвердить выход", "Отмена"))
@@ -37,6 +36,8 @@ COMMANDS = {**NAV, "📡 Статус": "/status", "🔄 Проверить": "/
             "🔕 Отключить уведомления": "/mute", "🔔 Включить уведомления": "/unmute",
             "5 мин": "/interval5", "15 мин": "/interval15", "30 мин": "/interval30"}
 HELP = ("🐦‍⬛ FunPayRaven · Помощь\n\n"
+        "/menu — главное меню\n/inbox — требует внимания\n/tools — автоматизация и пауза\n"
+        "/raise — поднятие лотов\n/night — ночной режим\n/preview — проверить автоответ\n"
         "/shop — сводка магазина\n/buyers — покупатели и заметки\n/reviews — отзывы без ответа\n"
         "/quick — быстрые ответы\n/alerts — контроль магазина\n/slow — долгие заказы\n"
         "/orders — заказы и отзывы\n/stats — статистика\n/chats — переписка\n"
@@ -100,7 +101,7 @@ class Telegram:
                 "link_preview_options": {"is_disabled": True}}
         if menu:
             args["reply_markup"] = MENU if menu is True else menu
-        self.call("sendMessage", **args)
+        return self.call("sendMessage", **args)
 
 
 class Panel:
@@ -110,6 +111,9 @@ class Panel:
         self.store = store
         self.seller = None
         self.probed = False
+        self.keys = {}
+        self.menu_id = None
+        self.edit_id = None
         self.access = Access((path or Path("data/raven-settings.json")).with_name("raven-access.json"),
                              owner, clock)
         self.prefs = read_preferences(path) if path else Preferences()
@@ -128,7 +132,54 @@ class Panel:
         return MENU if self.prefs.active and self.status and self.status.code == "ok" else LOGIN
 
     def reply(self, text, menu=None):
-        self.tg.send(self.owner, text, menu=menu or self.menu())
+        menu = menu or self.menu()
+        self.keys.clear()
+        self.menu_id = None
+        if not (self.store and self.access.open and "keyboard" in menu):
+            self.tg.send(self.owner, text, menu=menu)
+            return
+        nonce = secrets.token_urlsafe(9)
+        buttons = []
+        for row in menu["keyboard"]:
+            buttons.append([])
+            for item in row:
+                label = item["text"]
+                key = f"{nonce}.{len(self.keys)}"
+                self.keys[key] = label
+                buttons[-1].append({"text": label, "callback_data": key})
+        markup = {"inline_keyboard": buttons}
+        if self.edit_id:
+            try:
+                self.tg.call("editMessageText", chat_id=self.owner, message_id=self.edit_id,
+                             text=text, reply_markup=markup, link_preview_options={"is_disabled": True})
+                self.menu_id = self.edit_id
+                return
+            except TelegramError as exc:
+                if exc.code != 400:
+                    raise
+        sent = self.tg.send(self.owner, text, menu=markup)
+        if isinstance(sent, dict):
+            self.menu_id = sent.get("message_id")
+
+    def callback(self, query):
+        msg, sender = query.get("message") or {}, query.get("from") or {}
+        chat = msg.get("chat") or {}
+        if (not self.owner or sender.get("id") != self.owner or sender.get("is_bot")
+                or chat.get("type") != "private" or chat.get("id") != self.owner or not query.get("id")):
+            return
+        key = query.get("data")
+        label = self.keys.get(key) if self.access.open and isinstance(key, str) else None
+        if not label or not self.menu_id or msg.get("message_id") != self.menu_id:
+            self.tg.call("answerCallbackQuery", callback_query_id=query["id"],
+                         text="Открой актуальное меню командой /menu.")
+            return
+        self.tg.call("answerCallbackQuery", callback_query_id=query["id"])
+        self.keys.clear()
+        self.edit_id = self.menu_id
+        try:
+            self.handle({"message": {"chat": chat, "from": sender, "text": label}})
+        finally:
+            self.edit_id = None
 
     def save(self, **changes):
         updated = replace(self.prefs, **changes)
@@ -148,7 +199,8 @@ class Panel:
         self.reply(f"⚙️ FunPayRaven {VERSION}\n\nПроверки {mode} · каждые {self.prefs.minutes} мин\n"
                    f"Уведомления {state} · магазин обновляется раз в минуту при открытой панели\n\nВыбери интервал или измени уведомления.",
                    keyboard((toggle,), ("5 мин", "15 мин", "30 мин"),
-                            ("🔑 Сменить пароль", "🔒 Закрыть панель"), ("↩️ В меню",)))
+                            ("🔔 Контроль", "📡 Статус"), ("🔄 Обновить сессию", "ℹ️ Помощь"),
+                            ("🔑 Сменить пароль", "🔒 Закрыть панель"), ("🚪 Выйти", "↩️ В меню")))
 
     def refresh(self):
         self.status = self.account.check()
@@ -175,9 +227,14 @@ class Panel:
 
     def report(self, profile=False):
         status = self.status
-        rows = ["FunPayRaven", "", MESSAGES[status.code]]
+        rows = [f"🐦‍⬛ FunPayRaven · {VERSION}", "", MESSAGES[status.code]]
         if status.code == "ok":
             rows.append(f"👤 {status.name} · ID {status.uid}")
+            if self.store and not profile:
+                rows.append("\n📥 Входящие — заказы, чаты и отзывы")
+                rows.append("⚡ Автоматизация — ответы, выдача и поднятие")
+                if self.seller and self.seller.shop.get("paused"):
+                    rows.append("⏸ Автоматические действия на паузе")
             if profile:
                 amounts = "  ·  ".join(status.balances) or "нет данных"
                 rows.extend(["", "Общий баланс", amounts, "", f"https://funpay.com/users/{status.uid}/"])
@@ -231,6 +288,9 @@ class Panel:
                 log("Открой личный чат бота и нажми /start для уведомлений.")
 
     def handle(self, update):
+        if update.get("callback_query"):
+            self.callback(update["callback_query"])
+            return
         msg = update.get("message") or {}
         chat, sender = msg.get("chat") or {}, msg.get("from") or {}
         uid = sender.get("id")
@@ -241,6 +301,8 @@ class Panel:
         if not text:
             return
         cmd = COMMANDS.get(text, text.split()[0].split("@")[0].lower())
+        if cmd == "/menu":
+            cmd = "/start"
         if not self.owner:
             if cmd in ("/id", "/start"):
                 self.tg.send(uid, f"Твой Telegram ID — {uid}.\n"
@@ -252,6 +314,8 @@ class Panel:
                 self.tg.send(uid, f"Твой Telegram ID — {uid}.", menu=False)
             return
         if cmd == "/id":
+            if self.seller:
+                self.seller.clear()
             self.reply(f"Твой Telegram ID — {uid}.")
             return
         if not self.access.open:
@@ -382,7 +446,7 @@ def run(env):
                 ready = True
             panel.tick()
             updates = tg.call("getUpdates", offset=offset, timeout=20, limit=20,
-                              allowed_updates=["message"])
+                              allowed_updates=["message", "callback_query"])
             for update in updates:
                 offset = update["update_id"] + 1
                 panel.handle(update)
